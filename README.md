@@ -1,0 +1,120 @@
+# deck
+
+Every Claude Code session of every account on your machine, in one terminal panel. See at a glance
+who is working, who stopped waiting for you and how much of each account's limits is left, and
+jump into any session's Claude Code without leaving the terminal.
+
+![deck in a 140 x 36 terminal: on top, one card per Claude Code account with its 5-hour and weekly usage; below, the filters and every session grouped by account and repository, each with what it asks or does, its model, effort, tokens and pull requests](docs/agents.png)
+
+> The interface is in Portuguese (pt-BR) for now.
+
+## Why
+
+With several Claude Code sessions running at once, across more than one account, it gets hard to
+know where to look. deck keeps answering three questions:
+
+- **Who is waiting for you?** A session that asked something, or a pull request that got a review,
+  shows in a notice in the corner, and the top line counts them.
+- **What is moving?** Every background session (`claude --bg`) of every account, as one
+  `claude agents` for all of them: what it is doing, its model, its tokens and its pull requests,
+  colored by whose turn it is (CI running, failing, approved, merged).
+- **How much is left?** Each account's 5-hour and weekly usage, with a sparkline of how it got
+  there, and which account has the most room for the next session.
+
+It fits anything from a tmux pane to a full monitor, even a phone's terminal held upright, and comes
+with 50 color themes.
+
+## What it does
+
+deck is made of tabs; each tab's number opens it.
+
+### 1 · Agents
+
+All background sessions of every Claude Code config dir on the machine (`~/.claude`,
+`~/.claude-2`, …, or `$CLAUDE_CONFIG_DIR`). From here you can:
+
+- start a new session in the account with the most room, choosing the folder, model and effort;
+- open a session's Claude Code inside deck (its `claude attach`) with `Enter`, and come back with
+  `Ctrl+Z`; on a wide terminal, `c` keeps it beside the list, following the selection;
+- rename a session, resume one that stopped at its limit, kill one with `Ctrl+X` twice and bring it
+  back with `X`;
+- open the pull requests a session worked on (`p`), or list them with their CI and review state
+  from GitHub (`P`);
+- filter to the sessions waiting for you, by account or by period, and organize them in your own
+  groups and sections.
+
+![The Claude Code of the session chosen, beside the list](docs/split-agents.png)
+
+### 2 · Vitals
+
+[vitals](https://github.com/victorlcampos/vitals) inside deck: CPU, memory, disks and the Claude
+Code limits. Without it installed, the tab offers to install it.
+
+### Your own tabs
+
+Any terminal command can be a tab: `htop`, `lazygit`, `watch kubectl get pods`. The `+` on the top
+line opens the tabs modal, where you create, turn on and off, and reorder every tab, deck's too.
+
+## Install
+
+On Linux x86_64, with [`gh`](https://cli.github.com) logged in (`gh auth login`):
+
+```sh
+mkdir -p ~/.local/bin
+gh release download --repo Casadororo/deck -p deck-x86_64-linux -O ~/.local/bin/deck && chmod +x ~/.local/bin/deck
+```
+
+It runs on any Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+), needs `~/.local/bin` on
+your PATH and, from then on, updates itself.
+
+Anywhere else, build it with Rust 1.88 or newer:
+
+```sh
+cargo install --git https://github.com/Casadororo/deck --locked
+```
+
+## Use
+
+```sh
+deck              # open the panel
+deck update       # update now
+deck keys         # every command and its keys
+deck --help       # all the options
+```
+
+Three keys lead to everything, and `?` shows the rest:
+
+| Key | |
+| --- | --- |
+| `Ctrl+K` | Search sessions by name or pull request |
+| `Ctrl+P` | The commands for what is selected, each with its key |
+| `Ctrl+D` | deck's own commands: tabs, theme, settings |
+
+Day to day: `1` `2` switch tabs, `Enter` enters a session and `Ctrl+Z` comes back, `c` puts Claude
+Code beside the list, `Space` starts a new session, `Ctrl+X` twice kills one and `q` quits. Any key
+can be changed: `Tab` on a command in `Ctrl+P`, `deck keys`, or `~/.config/deck/keybindings.json`,
+in Claude Code's own keybindings format.
+
+Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · ✗ ended.
+
+## What deck reads and writes
+
+- **Reads** the sessions, jobs and transcripts of the Claude Code config dirs on this machine.
+- **Asks** each account's usage from the same endpoint Claude Code's `/usage` uses, with that
+  account's own login, only while the agents tab is open. deck only reads the login: it never
+  refreshes or writes it, and passes the token to `curl` on standard input, never on the command
+  line.
+- **Asks GitHub**, through your `gh`, for the state of the pull requests your sessions opened.
+- **Acts** on a session only through `claude` itself (`claude --bg`, `claude attach`, `claude rm`),
+  when you ask.
+- **Writes** only its own settings, in `~/.config/deck/`.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+Screenshots, releases and every key in detail are in the [manual](docs/manual.md) (in Portuguese).

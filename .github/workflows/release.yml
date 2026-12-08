@@ -1,0 +1,91 @@
+name: Release
+
+# Every merge into main publishes a version of deck: .github/release.sh picks it, checks that deck
+# says it, and pushes its tag. Then the tag's GitHub release gets the deck built for Linux x86_64,
+# which `deck update` downloads with gh; elsewhere, or without gh, it builds the tag with cargo.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    # One at a time, so that merges in a row never pick the same version. A tag waiting behind
+    # another gives way to a newer one, whose version brings the older merge too. The deck of one
+    # builds while the next one tags.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    outputs:
+      # The version published, or nothing when the merge already had one.
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Every tag, to find the highest.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tag the next version
+        id: tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          .github/release.sh
+
+  # The deck of the tag, built on Ubuntu 22.04, so that it runs there and on every Linux with a
+  # newer glibc (2.34+). Each build uploads its files, the executable and its .sha256, as an
+  # artifact of its own, which publish puts on the release.
+  deck:
+    needs: tag
+    if: needs.tag.outputs.version != ''
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      # A release's deck updates itself (update::release).
+      DECK_RELEASE: "1"
+    steps:
+      - name: Compiler
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git
+      - uses: actions/checkout@v5
+        with:
+          ref: v${{ needs.tag.outputs.version }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo build --release --locked
+      - name: The deck and its SHA-256
+        run: |
+          cp target/release/deck deck-x86_64-linux
+          sha256sum deck-x86_64-linux >deck-x86_64-linux.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deck-x86_64-linux
+          path: deck-x86_64-linux*
+          if-no-files-found: error
+
+  # The tag's GitHub release, with the files of the build: gh is on the runner, not in the
+  # build's container.
+  publish:
+    needs: [tag, deck]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "deck $VERSION" --notes "deck $VERSION for Linux x86_64, which deck update downloads with gh."

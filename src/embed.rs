@@ -1,0 +1,597 @@
+//! An agent's real Claude Code inside deck, like a page in an iframe: `claude attach` runs in a
+//! pseudo-terminal of its own, a terminal emulator keeps its screen, and deck draws that screen
+//! in a pane. The keys go to it as a terminal would send them; the session keeps running when
+//! the pane closes, as it does when `claude attach` exits anywhere.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+
+/// Lines kept above the screen, for the mouse wheel to scroll back to.
+const SCROLLBACK: usize = 2000;
+
+pub struct Embed {
+    /// The agent's session: what `claude attach` took.
+    pub id: String,
+    pub name: String,
+    /// The keys go to the agent; without focus they go to deck, and the pane only shows.
+    pub focused: bool,
+    parser: vt100::Parser<Replies>,
+    output: Receiver<Vec<u8>>,
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    /// `claude attach`, until the pane closes and a thread of its own ends and reaps it.
+    child: Option<Box<dyn Child + Send + Sync>>,
+    /// Why the agent's terminal closed, once it did.
+    pub ended: Option<String>,
+    /// When the program started, in seconds since the epoch.
+    pub since: u64,
+}
+
+/// What the emulator answers back to the program: the questions a terminal must answer, or the
+/// program waits for an answer that never comes. And whether it asked to hear when the pane gains
+/// and loses the keys (`CSI ? 1004 h`), which the emulator does not keep.
+#[derive(Default)]
+struct Replies {
+    out: Vec<u8>,
+    focus_events: bool,
+}
+
+impl vt100::Callbacks for Replies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        _second: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        match (first, c, params.first().and_then(|param| param.first())) {
+            // Primary device attributes: a VT220 with ANSI colors, as tmux says.
+            (None, 'c', None | Some(0)) => self.out.extend_from_slice(b"\x1b[?62;22c"),
+            // Secondary device attributes.
+            (Some(b'>'), 'c', _) => self.out.extend_from_slice(b"\x1b[>1;10;0c"),
+            // Device status, and where the cursor is.
+            (None, 'n', Some(5)) => self.out.extend_from_slice(b"\x1b[0n"),
+            (None, 'n', Some(6)) => {
+                let (row, col) = screen.cursor_position();
+                self.out
+                    .extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+            }
+            (Some(b'?'), 'h' | 'l', _) if params.contains(&[1004].as_slice()) => {
+                self.focus_events = c == 'h';
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Embed {
+    /// `claude <args>` in a terminal of `rows` x `cols`, in the Claude Code account of
+    /// `claude_dir`: `claude attach <id>` for an agent, `claude agents` for an account.
+    pub fn claude(
+        args: &[&str],
+        id: &str,
+        name: &str,
+        claude_dir: &Path,
+        default_dir: bool,
+        (rows, cols): (u16, u16),
+    ) -> io::Result<Self> {
+        let mut command = CommandBuilder::new("claude");
+        command.args(args);
+        // ~/.claude is the default; setting it explicitly would also move where ~/.claude.json
+        // is read.
+        if default_dir {
+            command.env_remove("CLAUDE_CONFIG_DIR");
+        } else {
+            command.env("CLAUDE_CONFIG_DIR", claude_dir);
+        }
+        Self::spawn(command, id, name, (rows, cols))
+    }
+
+    pub fn spawn(
+        mut command: CommandBuilder,
+        id: &str,
+        name: &str,
+        (rows, cols): (u16, u16),
+    ) -> io::Result<Self> {
+        let (rows, cols) = (rows.max(2), cols.max(10));
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        if let Ok(dir) = std::env::current_dir() {
+            command.cwd(dir);
+        }
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(io::Error::other)?;
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(io::Error::other)?;
+        // The child has its own end; holding this one would keep the terminal open after it exits.
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
+        let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let (send, output) = channel();
+        std::thread::Builder::new()
+            .name("deck-agent".into())
+            .spawn(move || {
+                let mut chunk = [0u8; 16 * 1024];
+                while let Ok(read @ 1..) = reader.read(&mut chunk) {
+                    if send.send(chunk[..read].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            focused: true,
+            parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Replies::default()),
+            output,
+            writer,
+            master: pair.master,
+            child: Some(child),
+            ended: None,
+            since: crate::scan::now(),
+        })
+    }
+
+    /// Takes in what the program wrote since the last call and answers what it asked. True when
+    /// the screen changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            match self.output.try_recv() {
+                Ok(bytes) => {
+                    self.parser.process(&bytes);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if self.ended.is_none() {
+                        let status = self.child.as_mut().map(|child| child.try_wait());
+                        self.ended = Some(match status {
+                            Some(Ok(Some(status))) if status.success() => "saiu".into(),
+                            Some(Ok(Some(status))) => format!("saiu com {status}"),
+                            _ => "o terminal fechou".into(),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        let replies = std::mem::take(&mut self.parser.callbacks_mut().out);
+        if !replies.is_empty() {
+            self.write(&replies);
+        }
+        changed
+    }
+
+    pub fn screen(&self) -> &vt100::Screen {
+        self.parser.screen()
+    }
+
+    /// The terminal follows the pane's size.
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let (rows, cols) = (rows.max(2), cols.max(10));
+        if self.parser.screen().size() == (rows, cols) {
+            return;
+        }
+        self.parser.screen_mut().set_size(rows, cols);
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+    }
+
+    pub fn key(&mut self, key: KeyEvent) {
+        let screen = self.parser.screen();
+        let bytes = encode(key, screen.application_cursor());
+        if !bytes.is_empty() {
+            // Typing goes back to the bottom, as in a terminal.
+            self.parser.screen_mut().set_scrollback(0);
+            self.write(&bytes);
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.parser.screen().bracketed_paste() {
+            self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+        } else {
+            self.write(text.as_bytes());
+        }
+    }
+
+    /// The keys go to the agent, or back to deck; the program hears it when it asked to.
+    pub fn focus(&mut self, on: bool) {
+        if self.focused != on && self.parser.callbacks().focus_events {
+            self.write(if on { b"\x1b[I" } else { b"\x1b[O" });
+        }
+        self.focused = on;
+    }
+
+    /// A mouse event at `col`, `row` of the agent's screen. Claude Code asks for the mouse, and
+    /// gets it as a terminal sends it; for a program that does not, the wheel goes back through
+    /// the lines that left the top.
+    pub fn mouse(&mut self, kind: MouseEventKind, modifiers: KeyModifiers, col: u16, row: u16) {
+        let screen = self.parser.screen();
+        let (mode, encoding) = (
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+        );
+        if mode != vt100::MouseProtocolMode::None {
+            let bytes = encode_mouse(kind, modifiers, (col, row), mode, encoding);
+            if !bytes.is_empty() {
+                self.write(&bytes);
+            }
+            return;
+        }
+        let lines: isize = match kind {
+            MouseEventKind::ScrollUp => 3,
+            MouseEventKind::ScrollDown => -3,
+            _ => return,
+        };
+        let screen = self.parser.screen_mut();
+        let back = screen.scrollback().saturating_add_signed(lines);
+        screen.set_scrollback(back);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if self
+            .writer
+            .write_all(bytes)
+            .and_then(|()| self.writer.flush())
+            .is_err()
+            && self.ended.is_none()
+        {
+            self.ended = Some("o terminal fechou".into());
+        }
+    }
+}
+
+impl Drop for Embed {
+    /// Only `claude attach` ends: the session goes on in the background.
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // portable-pty sends SIGHUP and waits up to 200 ms before a SIGKILL: off the drawing.
+        // Waiting for it there reaps it; without that, every agent closed stayed a zombie until
+        // deck quit.
+        // portable-pty's writer, when it goes, types a new line and Ctrl+D for a shell to read the
+        // end of its input; to a `claude attach` still alive, they went into the session's prompt.
+        // It goes after the program does.
+        let writer = std::mem::replace(&mut self.writer, Box::new(io::sink()));
+        let _ = std::thread::Builder::new()
+            .name("deck-detach".into())
+            .spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(writer);
+            });
+    }
+}
+
+/// The bytes a terminal sends for a key (xterm's). The arrows say whether the program asked for
+/// application cursor keys.
+pub fn encode(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
+    let (shift, alt, ctrl) = (
+        key.modifiers.contains(KeyModifiers::SHIFT),
+        key.modifiers.contains(KeyModifiers::ALT),
+        key.modifiers.contains(KeyModifiers::CONTROL),
+    );
+    // xterm's modifier parameter: 1 plus shift 1, alt 2, ctrl 4.
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let escape = |text: &str| {
+        let mut bytes = Vec::with_capacity(text.len() + 1);
+        if alt {
+            bytes.push(0x1b);
+        }
+        bytes.extend_from_slice(text.as_bytes());
+        bytes
+    };
+    // Arrows, Home and End: ESC [ 1 ; m X with modifiers, else ESC O X or ESC [ X.
+    let cursor = |letter: char| {
+        if modifier > 1 {
+            format!("\x1b[1;{modifier}{letter}").into_bytes()
+        } else if application_cursor {
+            format!("\x1bO{letter}").into_bytes()
+        } else {
+            format!("\x1b[{letter}").into_bytes()
+        }
+    };
+    // Page Up, Delete, F5…: ESC [ n ~, or ESC [ n ; m ~.
+    let tilde = |n: u8| {
+        if modifier > 1 {
+            format!("\x1b[{n};{modifier}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
+    };
+    match key.code {
+        KeyCode::Char(c) if ctrl => {
+            let byte = match c.to_ascii_lowercase() {
+                letter @ 'a'..='z' => letter as u8 - b'a' + 1,
+                ' ' | '@' | '2' => 0,
+                '[' | '3' => 0x1b,
+                '\\' | '4' => 0x1c,
+                ']' | '5' => 0x1d,
+                '^' | '6' => 0x1e,
+                '_' | '-' | '7' | '/' => 0x1f,
+                '?' | '8' => 0x7f,
+                _ => return escape(&c.to_string()),
+            };
+            let mut bytes = if alt { vec![0x1b] } else { Vec::new() };
+            bytes.push(byte);
+            bytes
+        }
+        KeyCode::Char(c) => escape(&c.to_string()),
+        // Shift+Enter is a new line in Claude Code, as Alt+Enter, when the terminal tells them apart.
+        KeyCode::Enter if shift || alt => b"\x1b\r".to_vec(),
+        KeyCode::Enter => b"\r".to_vec(),
+        KeyCode::Tab => escape("\t"),
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Backspace if ctrl => escape("\x08"),
+        KeyCode::Backspace => escape("\x7f"),
+        KeyCode::Esc => b"\x1b".to_vec(),
+        KeyCode::Up => cursor('A'),
+        KeyCode::Down => cursor('B'),
+        KeyCode::Right => cursor('C'),
+        KeyCode::Left => cursor('D'),
+        KeyCode::Home => cursor('H'),
+        KeyCode::End => cursor('F'),
+        KeyCode::Insert => tilde(2),
+        KeyCode::Delete => tilde(3),
+        KeyCode::PageUp => tilde(5),
+        KeyCode::PageDown => tilde(6),
+        KeyCode::F(n @ 1..=4) if modifier == 1 => vec![0x1b, b'O', b'P' + n - 1],
+        KeyCode::F(n @ 1..=4) => {
+            format!("\x1b[1;{modifier}{}", (b'P' + n - 1) as char).into_bytes()
+        }
+        KeyCode::F(n @ 5..=12) => tilde([15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)]),
+        _ => Vec::new(),
+    }
+}
+
+/// The bytes a terminal sends for a mouse event at `col`, `row` (from 0) of the program's screen,
+/// in the mode and the encoding the program asked for: nothing for an event it did not ask for.
+pub fn encode_mouse(
+    kind: MouseEventKind,
+    modifiers: KeyModifiers,
+    (col, row): (u16, u16),
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Vec<u8> {
+    use vt100::MouseProtocolMode as Mode;
+    let button = |button: MouseButton| match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    };
+    let motion = matches!(mode, Mode::ButtonMotion | Mode::AnyMotion);
+    let (code, release) = match kind {
+        MouseEventKind::Down(pressed) => (button(pressed), false),
+        MouseEventKind::Up(released) if mode != Mode::Press => (button(released), true),
+        MouseEventKind::Drag(held) if motion => (button(held) + 32, false),
+        MouseEventKind::Moved if mode == Mode::AnyMotion => (35, false),
+        MouseEventKind::ScrollUp => (64, false),
+        MouseEventKind::ScrollDown => (65, false),
+        MouseEventKind::ScrollLeft => (66, false),
+        MouseEventKind::ScrollRight => (67, false),
+        _ => return Vec::new(),
+    };
+    let code = code
+        + 4 * u16::from(modifiers.contains(KeyModifiers::SHIFT))
+        + 8 * u16::from(modifiers.contains(KeyModifiers::ALT))
+        + 16 * u16::from(modifiers.contains(KeyModifiers::CONTROL));
+    if encoding == vt100::MouseProtocolEncoding::Sgr {
+        let end = if release { 'm' } else { 'M' };
+        return format!("\x1b[<{code};{};{}{end}", col + 1, row + 1).into_bytes();
+    }
+    // The old encoding: one byte each, 32 plus the value, and a release does not say which button.
+    let code = if release { (code & !3) | 3 } else { code };
+    let byte = |n: u16| u8::try_from(n.saturating_add(33)).unwrap_or(u8::MAX);
+    vec![
+        0x1b,
+        b'[',
+        b'M',
+        byte(code.saturating_sub(1)),
+        byte(col),
+        byte(row),
+    ]
+}
+
+/// The screen of the agent's terminal in `area`: its default colors are the theme's, `base`, and
+/// the rest are its own. The cursor, when the program shows it, for the caller to place.
+pub fn render(
+    screen: &vt100::Screen,
+    area: Rect,
+    buf: &mut Buffer,
+    base: Style,
+) -> Option<(u16, u16)> {
+    let (rows, cols) = screen.size();
+    for row in 0..rows.min(area.height) {
+        for col in 0..cols.min(area.width) {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            // The second half of a wide character: the first one already covers it.
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let mut style = base;
+            if let Some(fg) = color(cell.fgcolor()) {
+                style = style.fg(fg);
+            }
+            if let Some(bg) = color(cell.bgcolor()) {
+                style = style.bg(bg);
+            }
+            for (on, modifier) in [
+                (cell.bold(), Modifier::BOLD),
+                (cell.dim(), Modifier::DIM),
+                (cell.italic(), Modifier::ITALIC),
+                (cell.underline(), Modifier::UNDERLINED),
+                (cell.inverse(), Modifier::REVERSED),
+            ] {
+                if on {
+                    style = style.add_modifier(modifier);
+                }
+            }
+            let text = cell.contents();
+            buf[(area.x + col, area.y + row)]
+                .set_symbol(if text.is_empty() { " " } else { text })
+                .set_style(style);
+        }
+    }
+    let (row, col) = screen.cursor_position();
+    (!screen.hide_cursor() && screen.scrollback() == 0 && row < area.height && col < area.width)
+        .then_some((area.x + col, area.y + row))
+}
+
+fn color(color: vt100::Color) -> Option<Color> {
+    match color {
+        vt100::Color::Default => None,
+        vt100::Color::Idx(index) => Some(Color::Indexed(index)),
+        vt100::Color::Rgb(r, g, b) => Some(Color::Rgb(r, g, b)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Vec<u8> {
+        encode(KeyEvent::new(code, modifiers), false)
+    }
+
+    #[test]
+    fn sends_the_bytes_a_terminal_sends() {
+        let none = KeyModifiers::NONE;
+        assert_eq!(key(KeyCode::Char('é'), none), "é".as_bytes());
+        assert_eq!(key(KeyCode::Char('c'), KeyModifiers::CONTROL), [3]);
+        assert_eq!(key(KeyCode::Char('b'), KeyModifiers::ALT), b"\x1bb");
+        assert_eq!(key(KeyCode::Enter, none), b"\r");
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::SHIFT), b"\x1b\r");
+        assert_eq!(key(KeyCode::Backspace, none), [0x7f]);
+        assert_eq!(key(KeyCode::BackTab, KeyModifiers::SHIFT), b"\x1b[Z");
+        assert_eq!(key(KeyCode::Up, none), b"\x1b[A");
+        assert_eq!(
+            encode(KeyEvent::new(KeyCode::Up, none), true),
+            b"\x1bOA",
+            "application cursor keys"
+        );
+        assert_eq!(key(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(key(KeyCode::Delete, none), b"\x1b[3~");
+        assert_eq!(key(KeyCode::PageUp, KeyModifiers::SHIFT), b"\x1b[5;2~");
+        assert_eq!(key(KeyCode::F(1), none), b"\x1bOP");
+        assert_eq!(key(KeyCode::F(12), none), b"\x1b[24~");
+    }
+
+    #[test]
+    fn sends_the_mouse_as_the_program_asked() {
+        use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
+        let none = KeyModifiers::NONE;
+        let wheel = MouseEventKind::ScrollDown;
+        assert_eq!(
+            encode_mouse(wheel, none, (4, 9), Mode::AnyMotion, Encoding::Sgr),
+            b"\x1b[<65;5;10M"
+        );
+        let up = MouseEventKind::Up(MouseButton::Left);
+        assert_eq!(
+            encode_mouse(
+                up,
+                KeyModifiers::CONTROL,
+                (0, 0),
+                Mode::PressRelease,
+                Encoding::Sgr
+            ),
+            b"\x1b[<16;1;1m"
+        );
+        assert_eq!(
+            encode_mouse(up, none, (0, 0), Mode::PressRelease, Encoding::Default),
+            [0x1b, b'[', b'M', 35, 33, 33]
+        );
+        assert!(encode_mouse(up, none, (0, 0), Mode::Press, Encoding::Sgr).is_empty());
+        let moved = MouseEventKind::Moved;
+        assert!(encode_mouse(moved, none, (0, 0), Mode::ButtonMotion, Encoding::Sgr).is_empty());
+    }
+
+    #[test]
+    fn shows_what_a_program_writes_and_answers_what_it_asks() {
+        let mut command = CommandBuilder::new("sh");
+        // Asks where the cursor is, as a full-screen program does, and prints what came back.
+        command.args([
+            "-c",
+            "printf '\\033[1;31mola\\033[0m mundo'; stty raw -echo; printf '\\033[6n'; \
+             reply=$(dd bs=1 count=7 2>/dev/null | od -An -c | tr -d ' '); stty sane; \
+             printf '\\n%s' \"$reply\"; sleep 0.2",
+        ]);
+        let mut embed = Embed::spawn(command, "test", "test", (5, 30)).unwrap();
+        let start = std::time::Instant::now();
+        while embed.ended.is_none() && start.elapsed().as_secs() < 5 {
+            embed.pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let screen = embed.screen().contents();
+        assert!(screen.starts_with("ola mundo"), "{screen:?}");
+        assert!(
+            screen.contains("033[1;10R"),
+            "the cursor was at 1;10: {screen:?}"
+        );
+        let cell = embed.screen().cell(0, 0).unwrap();
+        assert_eq!((cell.bold(), cell.fgcolor()), (true, vt100::Color::Idx(1)));
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 5));
+        render(embed.screen(), buf.area, &mut buf, Style::new());
+        assert_eq!(buf[(0, 0)].symbol(), "o");
+        assert_eq!(buf[(0, 0)].fg, Color::Indexed(1));
+        assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_ends_the_program_types_nothing_and_leaves_no_zombie() {
+        let typed = std::env::temp_dir().join(format!("deck-typed-{}", std::process::id()));
+        // Keeps what it reads, and outlives the hangup for a moment, as `claude attach` does.
+        let mut command = CommandBuilder::new("sh");
+        command.args([
+            "-c",
+            "trap '' HUP; stty raw -echo; echo pronto; exec cat > \"$0\"",
+        ]);
+        command.arg(&typed);
+        let mut embed = Embed::spawn(command, "test", "test", (5, 30)).unwrap();
+        let start = std::time::Instant::now();
+        while !embed.screen().contents().contains("pronto") && start.elapsed().as_secs() < 5 {
+            embed.pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let pid = embed.child.as_ref().unwrap().process_id().unwrap();
+        let proc = format!("/proc/{pid}");
+        assert!(std::path::Path::new(&proc).exists());
+        drop(embed);
+        // A zombie keeps its /proc entry until its parent reaps it.
+        let start = std::time::Instant::now();
+        while std::path::Path::new(&proc).exists() && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!std::path::Path::new(&proc).exists(), "{proc} is left");
+        let read = std::fs::read(&typed).unwrap();
+        let _ = std::fs::remove_file(&typed);
+        assert_eq!(read, b"", "closing typed into the program");
+    }
+}
