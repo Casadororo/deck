@@ -69,7 +69,7 @@ Uso: deck [--claude-dir <pasta>]... [--theme <nome>] [--list-themes]
   --list-themes         lista os temas e sai
   --print               imprime uma tela e sai (tamanho de $COLUMNS x $LINES)
   --svg <arquivo>       como --print, mas grava a tela em SVG, com as cores do tema
-  update                baixa a versão mais nova do deck, com o gh, e a instala por cima
+  update                baixa a versão mais nova do deck, com o curl, e a instala por cima
                         deste; sem release para esta máquina, a compila com o cargo
   update --check        só diz se há uma versão mais nova; o deck aberto também confere,
                         de hora em hora, e se atualiza sozinho (o Ctrl+D desliga)
@@ -117,7 +117,7 @@ também edita.
 
 Atualizar: cada merge na main publica uma versão, com uma tag vX.Y.Z e, minutos depois, uma
 release com o deck pronto para Linux x86_64. Nele, a versão mais nova é a da última release,
-que o deck update baixa com o gh e confere pelo SHA-256 dela. Em outro sistema, sem o gh, ou
+que o deck update baixa com o curl e confere pelo SHA-256 dela. Em outro sistema, sem o curl, ou
 quando o deck da release não roda aqui (glibc anterior à 2.34), a mais nova é a tag mais alta,
 que o deck update compila com o git e o cargo desta máquina (cargo install --git --tag
 --locked). O deck novo só entra no lugar deste depois de dizer a versão nova; se algo falhar,
