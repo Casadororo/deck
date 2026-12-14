@@ -245,12 +245,14 @@ ou com `deck keys` ([teclas](#teclas)).
 
 O uso vem do mesmo endereço que o `/usage` do Claude Code pergunta, com o login de cada conta, e
 só enquanto a aba agents está aberta: um deck que nunca a mostra não pergunta nada com o login
-de ninguém. O login é só lido, nunca renovado nem gravado (o Claude Code renova o token quando
-volta a falar com a API), e o token vai ao `curl` pela entrada padrão, nunca na linha de comando
-que o `ps` mostra. Numa conta parada, ou com sessões que ainda não falaram com a API, o token fica
-vencido sem que o login esteja: o deck não pergunta nada, não acusa nada e olha de novo a cada
-minuto. Sem resposta, a aba mostra o último uso que o Claude Code salvou, em cinza quando tem mais
-de 10 minutos. As leituras da última semana ficam em `~/.config/deck/usage`, uma por linha, com a
+de ninguém. O deck nunca grava o login, e o token vai ao `curl` pela entrada padrão, nunca na linha
+de comando que o `ps` mostra. O Claude Code só renova o token quando volta a falar com a API: numa
+conta parada, como quando o deck abre junto com a máquina e nenhum Claude está aberto, o token fica
+vencido. Aí o deck roda o `claude auth status` naquela conta, que renova o login como uma sessão
+renovaria, com a trava do próprio Claude Code, e não manda mensagem nenhuma, então não gasta nada
+do limite. Se nem assim o token renova (a rede ainda não subiu, o login caiu), a conta diz `login
+não renovado` e o deck tenta de novo a cada minuto. Sem resposta, a aba mostra o último uso que o
+Claude Code salvou, em cinza quando tem mais de 10 minutos. As leituras da última semana ficam em `~/.config/deck/usage`, uma por linha, com a
 pasta e o e-mail da conta, e o gráfico abre com as do login de agora, com um ponto onde nenhum deck
 estava com a aba aberta.
 

@@ -102,10 +102,11 @@ que esperam você primeiro. Enter abre a sessão aqui, na conta dela, e numa con
 agents dela; Ctrl+X duas vezes mata a sessão e a tira do claude agents; pelo Ctrl+P, ou pela
 tecla que você der, renomeá-la ou abrir o PR dela. O uso vem do mesmo endereço que o
 /usage do Claude Code pergunta, com o login de cada conta, só enquanto a aba está aberta: o
-deck só lê o login, nunca o renova nem o grava, e o passa ao curl pela entrada padrão. A aba
-vitals roda dentro do deck o vitals do PATH, que segue medindo atrás das outras abas: Enter e Tab
-lhe passam as teclas, e Ctrl+Z as devolve. Sem ele, o 2 pergunta se você quer instalá-lo, e o y
-roda cargo install --locked --git https://github.com/victorlcampos/vitals.
+deck nunca grava o login (um vencido, o claude auth status da conta renova) e o passa ao curl
+pela entrada padrão. A aba vitals roda dentro do deck o vitals do PATH, que segue medindo
+atrás das outras abas: Enter e Tab lhe passam as teclas, e Ctrl+Z as devolve. Sem ele, o 2
+pergunta se você quer instalá-lo, e o y roda
+cargo install --locked --git https://github.com/victorlcampos/vitals.
 
 Suas abas: o + depois das abas, ou Abas no Ctrl+D, abre o modal das abas, com as teclas ou o
 mouse: cria uma aba com um comando do terminal, que roda nela como o vitals (htop, ou pods: watch

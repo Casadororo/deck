@@ -1,8 +1,8 @@
 //! The Claude Code accounts deck reads, as the fleet tab shows them: who is logged in to each and
-//! how much of its limits went. Only read: Claude Code renews its own login while it runs, and the
-//! token goes, by curl's stdin, only to the address its own `/usage` asks. The sessions of every
-//! account come from the scan. The readings of the last week are kept in deck's `usage` file, for
-//! the charts of the next deck.
+//! how much of its limits went. Never written by deck: an old login Claude Code renews, by its
+//! `claude auth status`, and the token goes, by curl's stdin, only to the address its own `/usage`
+//! asks. The sessions of every account come from the scan. The readings of the last week are kept
+//! in deck's `usage` file, for the charts of the next deck.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -225,6 +225,8 @@ struct Watch {
     oauth: Option<Value>,
     /// deck's `usage` file; None, nothing kept.
     file: Option<PathBuf>,
+    /// The Claude Code that renews an old login: `claude`, a stand-in in the tests.
+    claude: String,
 }
 
 impl Watch {
@@ -235,6 +237,7 @@ impl Watch {
             live: None,
             oauth: None,
             file: None,
+            claude: "claude".into(),
         }
     }
 
@@ -263,8 +266,7 @@ impl Watch {
         {
             self.account.history = kept(file, &self.account, now());
         }
-        let login = read_json(&self.account.dir.join(".credentials.json"));
-        self.oauth = login.map(|login| login["claudeAiOauth"].clone());
+        self.oauth = oauth(&self.account.dir);
         if let Some(oauth) = &self.oauth {
             self.account.plan = plan(
                 oauth["subscriptionType"].as_str(),
@@ -279,6 +281,7 @@ impl Watch {
     /// How much of the limits went, live from the address Claude Code's `/usage` asks, with this
     /// account's own login; and when to ask again, as vitals does.
     fn ask(&mut self, now: u64, config: Option<&Value>) {
+        self.renew(now);
         let (live, wait) = self
             .oauth
             .as_ref()
@@ -286,7 +289,7 @@ impl Watch {
         // A refusal keeps the last reading, and says why and when deck asks again.
         match live {
             Ok(live) => {
-                self.live = live.or(self.live.take());
+                self.live = Some(live);
                 self.account.refused = None;
             }
             Err(why) => {
@@ -299,6 +302,24 @@ impl Watch {
         self.account.usage = self.newest(config);
         self.remember(now);
         self.ask_after = now + wait;
+    }
+
+    /// An old token renewed by Claude Code first. It renews it only when it next talks to the API,
+    /// and with none of its sessions open, as when deck opens with the machine, nothing would.
+    /// `claude auth status` renews it as a session would, under Claude Code's own lock on the
+    /// login, and sends no message: nothing of the limits goes.
+    fn renew(&mut self, now: u64) {
+        let renewable = |oauth: &Value| {
+            oauth["refreshToken"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+                && old(oauth, now)
+        };
+        if self.oauth.as_ref().is_some_and(renewable) {
+            let status = ["auth", "status", "--json"];
+            let _ = crate::agents::run(&self.claude, &status, &self.account.dir, None);
+            self.oauth = oauth(&self.account.dir);
+        }
     }
 
     /// The usage read now in the chart and, when new, at the end of deck's `usage` file.
@@ -319,27 +340,26 @@ impl Watch {
     }
 }
 
-/// The live usage, none while the token waits for Claude Code to renew it, or why the address did
-/// not give it; and how long to wait before asking again. The address allows few questions: one
-/// every five minutes, and fifteen after it says too many.
-fn ask(oauth: &Value, now: u64) -> (Result<Option<Usage>, String>, u64) {
+/// The live usage, or why the address did not give it; and how long to wait before asking again.
+/// The address allows few questions: one every five minutes, and fifteen after it says too many.
+fn ask(oauth: &Value, now: u64) -> (Result<Usage, String>, u64) {
     let Some(token) = oauth["accessToken"]
         .as_str()
         .filter(|token| !token.is_empty())
     else {
         return (Err("sem login".into()), 300);
     };
-    // Claude Code renews the token when it next talks to the API, not before; deck never does. An
-    // old one is an account at rest, not a login gone: nothing to ask and nothing wrong.
-    if oauth["expiresAt"].as_u64().unwrap_or(0) <= (now + 60) * 1000 {
-        return (Ok(None), 60);
+    // Still old after `renew`: Claude Code could not renew it, as before the network comes up when
+    // the machine starts. Again in a minute.
+    if old(oauth, now) {
+        return (Err("login não renovado".into()), 60);
     }
     match curl(token) {
         Ok((200, body)) => match serde_json::from_str(&body)
             .ok()
             .and_then(|body| parse(&body, now))
         {
-            Some(usage) => (Ok(Some(usage)), 300),
+            Some(usage) => (Ok(usage), 300),
             None => (Err("resposta sem o uso".into()), 300),
         },
         Ok((429, _)) => (Err("muitos pedidos à API".into()), 900),
@@ -347,6 +367,16 @@ fn ask(oauth: &Value, now: u64) -> (Result<Option<Usage>, String>, u64) {
         Ok((code, _)) => (Err(format!("a API respondeu {code}")), 300),
         Err(_) => (Err("sem conexão com a API".into()), 300),
     }
+}
+
+/// A token old, or about to be in the minute deck takes to ask with it.
+fn old(oauth: &Value, now: u64) -> bool {
+    oauth["expiresAt"].as_u64().unwrap_or(0) <= (now + 60) * 1000
+}
+
+/// The login of the Claude Code account in `dir`, as Claude Code keeps it.
+fn oauth(dir: &Path) -> Option<Value> {
+    read_json(&dir.join(".credentials.json")).map(|login| login["claudeAiOauth"].clone())
 }
 
 /// A GET of the usage address through the machine's curl, so its proxy and certificates apply.
@@ -716,10 +746,67 @@ mod tests {
         assert_eq!(watch.newest(Some(&config("a"))).unwrap().as_of, 10);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn asks_nothing_with_a_token_to_renew_and_names_plans_as_people_call_them() {
+    fn has_claude_code_renew_an_old_login_before_asking_with_it() {
+        let home = crate::saved::tests::scratch("fleet-renew");
+        let dir = home.join(".claude-2");
+        std::fs::create_dir_all(&dir).unwrap();
+        let login = |token: &str, expires: u64| {
+            let login = json!({"claudeAiOauth": {"accessToken": token, "refreshToken": "r",
+                "expiresAt": expires}});
+            std::fs::write(dir.join(".credentials.json"), login.to_string()).unwrap();
+        };
+        // A Claude Code that renews the login of the account it runs in, and says how it ran.
+        let program = home.join("claude");
+        let called = home.join("called");
+        let renewed = r#"{"claudeAiOauth":{"accessToken":"t2","refreshToken":"r2","expiresAt":9999999999000}}"#;
+        crate::saved::tests::executable(
+            &program,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$@\" > '{}'\n\
+                 printf '%s' '{renewed}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n",
+                called.display()
+            ),
+        );
+        login("t", 1_000_030_000);
+        let mut watch = Watch::new(Account::of(std::slice::from_ref(&dir)).remove(0));
+        watch.claude = program.to_string_lossy().into();
+        watch.know();
+        watch.renew(1_000_000);
+        assert_eq!(
+            std::fs::read_to_string(&called).unwrap(),
+            format!("{}\nauth\nstatus\n--json\n", dir.display())
+        );
+        assert_eq!(watch.oauth.as_ref().unwrap()["accessToken"], "t2");
+        // A token still good is not renewed.
+        let _ = std::fs::remove_file(&called);
+        watch.renew(1_000_000);
+        assert!(!called.exists(), "renewed a token still good");
+
+        // A Claude Code that could not renew it, as before the network comes up: why, and again
+        // in a minute, with no question to the address.
+        crate::saved::tests::executable(&program, "#!/bin/sh\nexit 0\n");
+        login("t", 1_000_030_000);
+        watch.know();
+        watch.ask(1_000_000, None);
+        assert_eq!(
+            watch.account.refused,
+            Some(Refusal {
+                why: "login não renovado".into(),
+                again: 1_000_060
+            })
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn asks_nothing_with_a_token_left_old_and_names_plans_as_people_call_them() {
         let expiring = json!({"accessToken": "t", "expiresAt": 1_000_030_000_u64});
-        assert_eq!(ask(&expiring, 1_000_000), (Ok(None), 60));
+        assert_eq!(
+            ask(&expiring, 1_000_000),
+            (Err("login não renovado".into()), 60)
+        );
         assert_eq!(ask(&json!({}), 1_000_000), (Err("sem login".into()), 300));
         // A refusal keeps the last reading shown, and says why and when deck asks again.
         let mut watch = Watch::new(Account::default());
@@ -738,12 +825,11 @@ mod tests {
                 again: 1_000_300
             })
         );
-        // A token Claude Code has yet to renew is no refusal: the last reading stays, unflagged,
-        // and deck looks again in a minute.
+        // A token with nothing to renew it by keeps the last reading too, and deck looks again in
+        // a minute.
         watch.oauth = Some(expiring);
         watch.ask(1_000_000, None);
         assert_eq!(watch.account.usage, Some(read));
-        assert_eq!(watch.account.refused, None);
         assert_eq!(watch.ask_after, 1_000_060);
         assert_eq!(
             plan(Some("team"), Some("default_claude_max_5x")).as_deref(),
