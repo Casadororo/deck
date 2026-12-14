@@ -3215,11 +3215,7 @@ impl App {
 fn continued(session: &scan::Agent) -> agents::Session {
     agents::Session::Continue {
         id: session.id.clone(),
-        session: session.session.clone(),
         dir: session.claude_dir.clone(),
-        cwd: session.cwd.clone(),
-        model: session.model.clone(),
-        effort: session.effort.clone(),
     }
 }
 
@@ -4810,14 +4806,14 @@ mod tests {
         );
         app.act(keys::Action::Resume);
         assert!(app.agents.resumes.is_empty(), "R again lets it go");
-        // Scheduled, and the limit turned a minute ago: it continues, under its own id.
+        // Scheduled, and the limit turned a minute ago: the session itself continues.
         app.act(keys::Action::Resume);
         app.agents.resumes[0].1 = scan::now() - 120;
         app.due();
         assert!(app.agents.resumes.is_empty());
         let said = app.starting.take().unwrap().recv().unwrap().unwrap();
         assert!(
-            said.starts_with("Continue") && said.contains("a1-0000"),
+            said.starts_with("Continue") && said.contains("id: \"a1\""),
             "{said}"
         );
         // The limit already turned: R continues it now.

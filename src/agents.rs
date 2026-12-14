@@ -99,18 +99,11 @@ pub enum Session {
         effort: Option<String>,
         prompt: String,
     },
-    /// A session stopped at its account's limit, still waiting: `claude stop`, and then
-    /// `claude --bg --resume <session> continue`, which continues it in the background under the
-    /// same id, with the model and the effort it ran with: without them, Claude Code's own. Claude
-    /// Code has no command that writes to a session running.
-    Continue {
-        id: String,
-        session: String,
-        dir: PathBuf,
-        cwd: PathBuf,
-        model: Option<String>,
-        effort: Option<String>,
-    },
+    /// A session stopped at its account's limit, still waiting for you in `claude agents`:
+    /// "continue" typed into a `claude attach` of it, as you would, once the limit turned. It goes
+    /// on as the same session, with its conversation, model and effort. A `claude --bg --resume`
+    /// would start another session beside it instead.
+    Continue { id: String, dir: PathBuf },
     /// A session stopped: `claude respawn`, back in the background with its conversation.
     Respawn { id: String, dir: PathBuf },
     /// A session Ctrl+X killed, which `claude rm` took out of `claude agents` with its worktree
@@ -173,19 +166,10 @@ impl Session {
                     |line| format!("sessão nova: {line}"),
                 ))
             }
-            Self::Continue {
-                id,
-                session: whole,
-                dir,
-                cwd,
-                model,
-                effort,
-            } => {
-                if !valid(whole) {
-                    return Err("identificador de sessão inválido".into());
-                }
-                session(claude, "stop", id, dir)?;
-                resume(claude, whole, dir, cwd, model, effort, Some("continue"))?;
+            Self::Continue { id, dir } => {
+                let mut attach = attached(claude, id, dir)?;
+                type_line(&mut attach, "continue");
+                settle(&mut attach, Duration::from_secs(3), false);
                 Ok(format!("{id} retomada com “continue”"))
             }
             Self::Recover {
@@ -199,7 +183,7 @@ impl Session {
                     return Err("identificador de sessão inválido".into());
                 }
                 let cwd = cwd.ancestors().find(|at| at.is_dir()).unwrap_or(cwd);
-                resume(claude, whole, dir, cwd, model, effort, None)?;
+                resume(claude, whole, dir, cwd, model, effort)?;
                 let id: String = whole.chars().take(8).collect();
                 Ok(format!("{id} de volta, em background"))
             }
@@ -213,7 +197,7 @@ impl Session {
 }
 
 /// `claude --bg --resume <session>`, with the model and the effort it ran with (without them,
-/// Claude Code's own), and the prompt when given: without one, it waits for you.
+/// Claude Code's own), waiting for you.
 fn resume(
     claude: &str,
     whole: &str,
@@ -221,7 +205,6 @@ fn resume(
     cwd: &Path,
     model: &Option<String>,
     effort: &Option<String>,
-    prompt: Option<&str>,
 ) -> Result<String, String> {
     let mut args = vec!["--bg", "--resume", whole];
     if let Some(model) = model {
@@ -230,7 +213,6 @@ fn resume(
     if let Some(effort) = effort {
         args.extend(["--effort", effort]);
     }
-    args.extend(prompt);
     run(claude, &args, dir, Some(cwd))
 }
 
@@ -266,8 +248,13 @@ fn attached(claude: &str, id: &str, dir: &Path) -> Result<crate::embed::Embed, S
 
 /// Claude Code's `/rename <name>`, typed into its terminal.
 pub fn type_rename(attach: &mut crate::embed::Embed, name: &str) {
+    type_line(attach, &format!("/rename {name}"));
+}
+
+/// A line typed into Claude Code's prompt, and Enter.
+fn type_line(attach: &mut crate::embed::Embed, line: &str) {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    for c in format!("/rename {name}").chars() {
+    for c in line.chars() {
         attach.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
     attach.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -482,29 +469,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_session_continues_with_the_model_and_the_effort_it_ran_with() {
+    fn a_session_at_its_limit_continues_as_itself_with_continue_typed_into_its_attach() {
         let dir = scratch("continue-command");
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude");
         let output = dir.join("called");
+        // A `claude attach` that draws its prompt and keeps the line it is given.
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n",
-            quote(output.to_str().unwrap())
+            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$@\" > {out}\nprintf '❯ '\n\
+             read line\nprintf '%s\\n' \"$line\" >> {out}\nprintf 'working\\n'\nsleep 1\n",
+            out = quote(output.to_str().unwrap())
         );
         executable(&program, &script);
         let continued = Session::Continue {
             id: "job-123".into(),
-            session: "1a2b3c4d-0000".into(),
             dir: dir.join("account"),
-            cwd: dir.clone(),
-            model: Some("opus[1m]".into()),
-            effort: Some("xhigh".into()),
         };
-        assert!(continued.run_with(program.to_str().unwrap()).is_ok());
         assert_eq!(
-            std::fs::read_to_string(&output).unwrap(),
-            "stop\njob-123\n--bg\n--resume\n1a2b3c4d-0000\n--model\nopus[1m]\n--effort\nxhigh\ncontinue\n"
+            continued.run_with(program.to_str().unwrap()),
+            Ok("job-123 retomada com “continue”".into())
         );
+        let account = dir.join("account");
+        let expected = format!("{}\nattach\njob-123\ncontinue\n", account.display());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut called = String::new();
+        while Instant::now() < deadline {
+            called = std::fs::read_to_string(&output).unwrap_or_default();
+            if called == expected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The session itself, attached: no `claude stop`, no `--resume` of another one.
+        assert_eq!(called, expected);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
