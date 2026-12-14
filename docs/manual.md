@@ -223,10 +223,10 @@ A aba `1` junta numa tela as contas do Claude Code que o deck lê (`~/.claude`, 
 
 - **Retomar.** Uma sessão parada no limite da conta mostra `⏸`, quando o limite zera e o cartão
   diz quantas pararam. **Retomar**, no `Ctrl+P`, a retoma na hora, se o limite já zerou, ou agenda
-  a retomada para quando ele zerar, enquanto o deck estiver aberto; de novo, desagenda. Retomar é
-  `claude stop` e `claude --bg --resume <sessão> continue`, com o `--model` e o `--effort` com que
-  ela rodava, que a continua em background com o mesmo id: o Claude Code não tem um comando que
-  escreva numa sessão rodando. Uma sessão parada por outro motivo volta com `claude respawn`.
+  a retomada para quando ele zerar, enquanto o deck estiver aberto; de novo, desagenda. Retomar
+  digita `continue` num `claude attach` da própria sessão, como você faria, e sai: ela segue a
+  mesma sessão, com a conversa, o modelo e o esforço dela, sem outra ao lado. Uma sessão parada
+  por outro motivo volta com `claude respawn`.
 - **As mesmas sessões do agent view.** As de cada conta são as que o `claude agents` dela lista:
   todas as de background que ele guarda, rodando, paradas, terminadas ou que falharam, por mais
   antigas que sejam (as encerradas com ✗, e o cartão da conta as conta). As que terminaram mas
