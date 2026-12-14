@@ -1,11 +1,10 @@
 //! `deck update`: deck's newest version in place of the one running, as `grove update`,
-//! `meridian update` and `vitals update` do, saying the same things. Those download an executable
-//! from the public pages of a GitHub release (cerne::update), which a private repository answers
-//! with 404. deck's repository is private, so deck downloads its release with `gh`, through the
-//! user's login: on Linux x86_64, the newest version is the latest release, which the Release
-//! workflow publishes minutes after the tag, with the deck built on Ubuntu 22.04 and its SHA-256.
+//! `meridian update` and `vitals update` do, saying the same things. On Linux x86_64, the newest
+//! version is the latest release, which the Release workflow publishes minutes after the tag, with
+//! the deck built on Ubuntu 22.04 and its SHA-256; deck downloads them from the release's public
+//! pages with the machine's curl, so its proxy and certificates apply, and needs no login.
 //!
-//! Elsewhere, without gh, or when the release's deck does not run here (a glibc older than 2.34),
+//! Elsewhere, without curl, or when the release's deck does not run here (a glibc older than 2.34),
 //! deck builds its newest version from the code instead, with this computer's git and cargo,
 //! through the same access that installed it. A version is then a tag `vX.Y.Z` of the repository,
 //! and the newest is the highest one, pre-releases aside; `git ls-remote` lists the tags without
@@ -36,8 +35,8 @@ use sha2::{Digest, Sha256};
 /// Where deck's code is, as the README's `cargo install` reaches it.
 pub const REPO: &str = "https://github.com/Casadororo/deck.git";
 
-/// Where deck's releases are, as gh names the repository.
-const GITHUB: &str = "Casadororo/deck";
+/// Where deck's releases are: `latest` names the newest, `download/<tag>/<file>` its files.
+const RELEASES: &str = "https://github.com/Casadororo/deck/releases";
 
 /// The deck a release has, built for Linux x86_64, with its SHA-256 in `ASSET.sha256`.
 const ASSET: &str = "deck-x86_64-linux";
@@ -71,7 +70,7 @@ pub const EVERY: Duration = Duration::from_secs(60 * 60);
 /// there. Takes the repository, the tag and the folder.
 type Build<'a> = dyn Fn(&str, &str, &Path) -> Result<(), String> + 'a;
 
-/// What puts a release's files in a folder: `gh release download`, or what a test puts there.
+/// What puts a release's files in a folder: `download`, or what a test puts there.
 pub(crate) type Fetch<'a> = dyn Fn(&Path) -> Result<(), String> + 'a;
 
 /// The repository in DECK_REPO, or REPO: an https address, a fork or a copy.
@@ -208,10 +207,10 @@ fn newest(refs: &str) -> Option<(Version, String)> {
         .max()
 }
 
-/// The version of deck's latest release, with its tag, as `view` (gh) says it, when this deck
-/// updates from the releases: where they have a deck for it (`ready_made`), from deck's
-/// repository, not a $DECK_REPO. None when it builds from the tags instead, saying why when gh
-/// could not tell: no gh, no login, no release yet.
+/// The version of deck's latest release, with its tag, as `view` says it, when this deck updates
+/// from the releases: where they have a deck for it (`ready_made`), from deck's repository, not a
+/// $DECK_REPO. None when it builds from the tags instead, saying why when the releases could not
+/// tell: no curl, no network, no release yet.
 fn released(
     ready_made: bool,
     repo: &str,
@@ -228,38 +227,52 @@ fn released(
     Some((version, tag.to_string()))
 }
 
-/// The tag of deck's latest release, as gh prints it.
+/// The tag of deck's latest release: GitHub sends `latest` on to its tag's page.
 pub(crate) fn last_release() -> Result<String, String> {
-    gh(&[
-        "release", "view", "-R", GITHUB, "--json", "tagName", "-q", ".tagName",
-    ])
+    let latest = format!("{RELEASES}/latest");
+    let at = curl(&[
+        "--head",
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "%{url_effective}",
+        &latest,
+    ])?;
+    let tag = at.trim().rsplit_once("/tag/").map(|(_, tag)| tag);
+    tag.filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("nenhuma release em {RELEASES}"))
 }
 
-/// The files of deck's release `tag` whose names start with `asset`, in `folder`: the asset and
-/// its `.sha256`, through gh and the user's login.
+/// The asset of deck's release `tag` and its `.sha256`, in `folder`.
 pub(crate) fn download(tag: &str, asset: &str, folder: &Path) -> Result<(), String> {
-    let (pattern, folder) = (format!("{asset}*"), folder.to_string_lossy());
-    let args = [
-        "release", "download", tag, "-R", GITHUB, "-p", &pattern, "-D", &folder,
-    ];
-    gh(&args).map(drop)
+    for file in [asset.to_string(), format!("{asset}.sha256")] {
+        let to = folder.join(&file);
+        let from = format!("{RELEASES}/download/{tag}/{file}");
+        curl(&["--output", &to.to_string_lossy(), &from])?;
+    }
+    Ok(())
 }
 
-/// What gh prints, asking nothing, or why it did not: the first line it said.
-fn gh(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("gh")
+/// What curl prints, following GitHub's redirects over https only, or why it did not: the first
+/// line it said.
+fn curl(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("curl")
+        // First of all, so that no ~/.curlrc changes the question.
+        .arg("-q")
+        .args(["--silent", "--show-error", "--fail", "--location"])
+        .args(["--proto", "=https", "--max-time", "300"])
         .args(args)
-        .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => "não achei o gh".to_string(),
-            _ => format!("gh: {error}"),
+            io::ErrorKind::NotFound => "não achei o curl".to_string(),
+            _ => format!("curl: {error}"),
         })?;
     if !output.status.success() {
         return Err(match first_line(&output.stderr) {
-            Some(said) => format!("gh: {said}"),
-            None => format!("o gh saiu com {}", output.status),
+            Some(said) => said,
+            None => format!("o curl saiu com {}", output.status),
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -425,7 +438,7 @@ fn install(
     };
     let staged = &place.staged.0;
     if let Some(fetch) = fetch {
-        eprintln!("Baixando o {expected} da release, com o gh…");
+        eprintln!("Baixando o {expected} da release…");
         place.download(ASSET, fetch)?;
         match version_of(staged) {
             Ok(says) => return put(says, &format!("deck baixado da release {tag}")),
@@ -710,7 +723,8 @@ mod tests {
 
     #[test]
     fn the_newest_is_the_latest_release_on_linux_x86_64_with_gh_and_the_highest_tag_otherwise() {
-        let unasked = || -> Result<String, String> { panic!("no gh where there is no release") };
+        let unasked =
+            || -> Result<String, String> { panic!("no release asked where there is none") };
         assert_eq!(
             released(false, REPO, &unasked),
             None,
@@ -718,8 +732,8 @@ mod tests {
         );
         let copy = "file:///home/a/deck";
         assert_eq!(released(true, copy, &unasked), None, "$DECK_REPO: cargo");
-        let no_gh = || Err("não achei o gh".to_string());
-        assert_eq!(released(true, REPO, &no_gh), None, "no gh, no login: cargo");
+        let no_curl = || Err("não achei o curl".to_string());
+        assert_eq!(released(true, REPO, &no_curl), None, "no curl: cargo");
         let latest = || Ok("v0.3.0\n".to_string());
         assert_eq!(
             released(true, REPO, &latest),
@@ -747,10 +761,10 @@ mod tests {
         let asked = std::cell::Cell::new(0);
         let right = saying("deck 0.3.0");
 
-        let offline = |_: &Path| Err("gh: offline".to_string());
+        let offline = |_: &Path| Err("curl: offline".to_string());
         assert_eq!(
             to_0_3_0(&installed, Some(&offline), &no_build),
-            Err("gh: offline".into())
+            Err("curl: offline".into())
         );
         same("no download");
 

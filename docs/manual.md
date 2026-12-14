@@ -431,14 +431,14 @@ Num painel pequeno a sessão ocupa tudo entre a linha de cima e o rodapé:
 
 ## Instalar
 
-No Linux x86_64, o deck vem pronto da última release, pelo `gh`:
+No Linux x86_64, o deck vem pronto da última release:
 
 ```sh
 mkdir -p ~/.local/bin
-gh release download --repo Casadororo/deck -p deck-x86_64-linux -O ~/.local/bin/deck && chmod +x ~/.local/bin/deck
+curl -fL https://github.com/Casadororo/deck/releases/latest/download/deck-x86_64-linux -o ~/.local/bin/deck && chmod +x ~/.local/bin/deck
 ```
 
-O `gh` baixa com o seu login (`gh auth login`). A pasta `~/.local/bin` precisa estar no PATH: no
+A pasta `~/.local/bin` precisa estar no PATH: no
 Ubuntu, o `~/.profile` a põe lá quando ela existe, a partir do próximo login. O deck pronto é
 compilado no Ubuntu 22.04 e roda em todo Linux com glibc 2.34 ou mais nova (Ubuntu 22.04+, Debian
 12+). Dali em diante ele se atualiza sozinho ([Atualizar](#atualizar)).
@@ -467,13 +467,13 @@ deck --version        # a versão deste deck
 
 Cada merge na `main` publica uma versão ([Publicar uma versão](#publicar-uma-versão)): uma tag
 `vX.Y.Z` e, minutos depois, uma release do GitHub com o deck pronto para Linux x86_64. O deck baixa
-a release com o `gh`, pelo seu login:
+a release das páginas públicas dela com o `curl` da máquina, sem login:
 
-- **No Linux x86_64, com o `gh`**, a versão mais nova é a da última release (`gh release view`). O
-  `deck update` baixa o `deck-x86_64-linux` dela com o `gh release download`, numa pasta ao lado do
-  deck, e confere o SHA-256 com o `deck-x86_64-linux.sha256` da release. Uma versão só aparece
-  quando a release dela já tem o deck pronto.
-- **Em outro sistema, sem o `gh` ou sem o login dele**, a versão mais nova é a tag `vX.Y.Z` mais
+- **No Linux x86_64, com o `curl`**, a versão mais nova é a da última release (a tag para onde o
+  GitHub manda o `releases/latest`). O `deck update` baixa o `deck-x86_64-linux` dela numa pasta ao
+  lado do deck e confere o SHA-256 com o `deck-x86_64-linux.sha256` da release. Uma versão só
+  aparece quando a release dela já tem o deck pronto.
+- **Em outro sistema, sem o `curl` ou sem rede até o GitHub**, a versão mais nova é a tag `vX.Y.Z` mais
   alta do repositório, sem contar as pré-versões (`v1.0.0-rc.1`), e o `git ls-remote` lê as tags
   sem baixar nada. O `deck update` a compila com o git e o cargo desta máquina, pelo mesmo acesso
   do `cargo install` de [Instalar](#instalar), em uns 30 s. No lugar do SHA-256 da release, quem
@@ -490,8 +490,8 @@ e faz o `deck update` compilar dele: o https, um fork ou uma cópia local (`file
 
 O deck aberto também se atualiza sozinho, como o Claude Code. De hora em hora, contada entre todos
 os decks abertos, ele roda em segundo plano o `deck update --quiet`: o mesmo `deck update`, sem
-perguntar nada e, quando compila, com o cargo na prioridade mais baixa (`nice`). Nem o `gh` nem o
-git pedem senha, e o git não pede a frase da chave SSH: sem a chave no ssh-agent, a compilação não
+perguntar nada e, quando compila, com o cargo na prioridade mais baixa (`nice`). O git não pede
+senha, e o git não pede a frase da chave SSH: sem a chave no ssh-agent, a compilação não
 acontece. Tudo o que ele diz vai para `~/.config/deck/update.log`, nada para a tela, e ele termina
 mesmo que você feche o deck no meio. Com o deck novo no lugar, o rodapé avisa
 (`deck 0.2.47 instalado: reabra o deck para usar`), e o próximo deck aberto já é o novo.
@@ -831,7 +831,7 @@ Cada merge na `main` publica uma versão sozinha. O workflow Release
 (`.github/workflows/release.yml`) tem três jobs:
 
 1. **`tag`** roda o `.github/release.sh`, que cria a tag `vX.Y.Z`, a envia ao GitHub e passa a
-   versão aos jobs seguintes. Um deck que compila (outro sistema, sem o `gh`) já a instala.
+   versão aos jobs seguintes. Um deck que compila (outro sistema, sem o `curl`) já a instala.
 2. **`deck`** compila o deck da tag num contêiner `ubuntu:22.04`, para rodar em todo Linux com
    glibc 2.34 ou mais nova, e sobe o `deck-x86_64-linux` e o `deck-x86_64-linux.sha256` como
    artefato. O `DECK_RELEASE` do build diz ao deck que ele é de release, e que se atualiza sozinho.

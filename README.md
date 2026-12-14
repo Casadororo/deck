@@ -57,11 +57,11 @@ line opens the tabs modal, where you create, turn on and off, and reorder every 
 
 ## Install
 
-On Linux x86_64, with [`gh`](https://cli.github.com) logged in (`gh auth login`):
+On Linux x86_64:
 
 ```sh
 mkdir -p ~/.local/bin
-gh release download --repo Casadororo/deck -p deck-x86_64-linux -O ~/.local/bin/deck && chmod +x ~/.local/bin/deck
+curl -fL https://github.com/Casadororo/deck/releases/latest/download/deck-x86_64-linux -o ~/.local/bin/deck && chmod +x ~/.local/bin/deck
 ```
 
 It runs on any Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+), needs `~/.local/bin` on
@@ -118,3 +118,7 @@ cargo fmt --check
 ```
 
 Screenshots, releases and every key in detail are in the [manual](docs/manual.md) (in Portuguese).
+
+## License
+
+[MIT](LICENSE)

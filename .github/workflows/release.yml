@@ -2,7 +2,7 @@ name: Release
 
 # Every merge into main publishes a version of deck: .github/release.sh picks it, checks that deck
 # says it, and pushes its tag. Then the tag's GitHub release gets the deck built for Linux x86_64,
-# which `deck update` downloads with gh; elsewhere, or without gh, it builds the tag with cargo.
+# which `deck update` downloads with curl; elsewhere, or without curl, it builds the tag with cargo.
 
 on:
   push:
@@ -88,4 +88,4 @@ jobs:
           VERSION: ${{ needs.tag.outputs.version }}
         run: |
           gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "deck $VERSION" --notes "deck $VERSION for Linux x86_64, which deck update downloads with gh."
+            --title "deck $VERSION" --notes "deck $VERSION for Linux x86_64, which deck update downloads and checks against its SHA-256."
