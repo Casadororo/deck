@@ -1544,6 +1544,28 @@ impl App {
             .and_then(|(_, session)| session)
     }
 
+    /// The folder the selection is in: its session's or, on the line of a group or a section, the
+    /// first of its sessions'. A new session starts there.
+    fn chosen_folder(&self) -> Option<PathBuf> {
+        if let Some(session) = self.target() {
+            return Some(session.cwd.clone());
+        }
+        let Some(&Pick::Group(top, at)) =
+            self.picked.as_ref().filter(|_| self.tab == ui::Tab::Fleet)
+        else {
+            return None;
+        };
+        let kept = if top {
+            &self.agents.groups
+        } else {
+            &self.agents.sections
+        };
+        let (_, ids) = kept.get(at)?;
+        ids.iter()
+            .find_map(|id| self.snap.sessions.iter().find(|session| &session.id == id))
+            .map(|session| session.cwd.clone())
+    }
+
     /// A new name for the selection's agent, or session, written over the name it has on its
     /// line, as `claude agents` renames.
     fn ask_rename(&mut self) -> Option<String> {
@@ -2384,8 +2406,7 @@ impl App {
             self.agents.draft = Some(kept);
             return None;
         }
-        let chosen = self.target().map(|session| session.cwd.clone());
-        let folders = self.folders(chosen.into_iter().collect());
+        let folders = self.folders(self.chosen_folder().into_iter().collect());
         let (model, effort) = self.saved.choice();
         // The account of the last one, while it is still one of deck's; else auto.
         let account = self.saved.account().and_then(|label| {
@@ -4451,6 +4472,38 @@ mod tests {
         typing(&mut app, "outra");
         press(&mut app, KeyCode::Esc);
         assert!(app.agents.draft.is_none() && app.starting.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_session_from_a_group_or_a_section_line_starts_in_its_sessions_folder() {
+        let dir = scratch("new-from-group");
+        let mut app = open(&dir);
+        fleet(&mut app);
+        let (billing, portal) = (dir.join("billing"), dir.join("portal"));
+        for folder in [&billing, &portal] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        // The first session open is billing's; the group's and the section's is portal's.
+        let mut sessions = app.snap.sessions.clone();
+        sessions[0].cwd = billing.clone();
+        sessions[1].cwd = portal.clone();
+        read_again(&mut app, sessions);
+        press(&mut app, KeyCode::Char('1'));
+        app.agents.groups.push(("Agenda".into(), vec!["a1".into()]));
+        app.picked = Some(Pick::Group(true, 0));
+        app.act(keys::Action::New);
+        let first = app.agents.draft.as_ref().unwrap().folders.first().cloned();
+        assert_eq!(first, Some(portal.clone()), "the group's folder");
+        press(&mut app, KeyCode::Esc);
+        app.agents.groups.clear();
+        app.agents
+            .sections
+            .push(("Telas".into(), vec!["a1".into()]));
+        app.picked = Some(Pick::Group(false, 0));
+        app.act(keys::Action::New);
+        let first = app.agents.draft.as_ref().unwrap().folders.first().cloned();
+        assert_eq!(first, Some(portal), "the section's folder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
