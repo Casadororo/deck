@@ -1,0 +1,747 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>deck · Every Claude Code session, in one terminal panel</title>
+<meta name="description" content="deck shows every Claude Code session of every account on your machine in one terminal panel: who is working, who is waiting for you and how much of each account's limits is left.">
+<meta name="theme-color" content="#0d1117">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:title" content="deck · Every Claude Code session, in one terminal panel">
+<meta property="og:description" content="Who is working, who is waiting for you and how much of each account's limits is left. Open source, MIT.">
+<meta property="og:url" content="https://casadororo.github.io/deck/">
+<meta property="og:image" content="https://casadororo.github.io/deck/img/agents.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@400..800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<script>document.documentElement.classList.add('js')</script>
+<style>
+:root {
+  --bg: #0d1117;
+  --bg-deep: #010409;
+  --surface: #161b22;
+  --surface-2: #1c2129;
+  --border: #30363d;
+  --border-soft: rgba(240, 246, 252, .1);
+  --text: #e6edf3;
+  --muted: #9198a1;
+  --faint: #6e7681;
+  --term: #15181e;
+  --blue: #7aa2f7;
+  --purple: #bb9af7;
+  --cyan: #7dcfff;
+  --green: #9ece6a;
+  --red: #f7768e;
+  --orange: #e0af68;
+  --sans: "Mona Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --wrap: 1216px;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 80px; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 18px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+a { color: inherit; text-decoration: none; }
+img { display: block; max-width: 100%; height: auto; }
+code, kbd, pre { font-family: var(--mono); }
+.wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
+
+/* nav */
+.nav {
+  position: sticky; top: 0; z-index: 50;
+  background: rgba(13, 17, 23, .72);
+  backdrop-filter: saturate(180%) blur(16px);
+  -webkit-backdrop-filter: saturate(180%) blur(16px);
+  border-bottom: 1px solid var(--border-soft);
+}
+.nav .wrap { display: flex; align-items: center; gap: 32px; height: 64px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 19px; letter-spacing: -.01em; }
+.brand-mark {
+  font-family: var(--mono); font-weight: 600; font-size: 15px;
+  background: var(--blue); color: #15181e;
+  padding: 2px 9px; border-radius: 6px;
+}
+.nav-links { display: flex; gap: 28px; font-size: 15px; color: var(--muted); }
+.nav-links a:hover { color: var(--text); }
+.nav-cta { margin-left: auto; }
+
+/* buttons */
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  font: 600 16px/1 var(--sans);
+  padding: 14px 22px; border-radius: 10px;
+  border: 1px solid transparent;
+  transition: transform .15s ease, background .15s ease, border-color .15s ease, box-shadow .15s ease;
+  cursor: pointer; white-space: nowrap;
+}
+.btn svg { width: 16px; height: 16px; fill: currentColor; }
+.btn:hover { transform: translateY(-1px); }
+.btn-primary { background: var(--text); color: var(--bg-deep); }
+.btn-primary:hover { background: #fff; box-shadow: 0 8px 30px -8px rgba(187, 154, 247, .6); }
+.btn-ghost { background: rgba(110, 118, 129, .1); border-color: var(--border); color: var(--text); }
+.btn-ghost:hover { background: rgba(110, 118, 129, .2); border-color: #8b949e; }
+.btn-sm { font-size: 14px; padding: 8px 14px; border-radius: 8px; }
+.count {
+  font-family: var(--mono); font-size: 12px; font-weight: 600;
+  background: rgba(110, 118, 129, .25); border-radius: 999px; padding: 2px 8px; margin-left: 2px;
+}
+.count:empty { display: none; }
+
+/* hero */
+.hero { position: relative; padding: 112px 0 40px; text-align: center; isolation: isolate; }
+.hero::before {
+  content: ""; position: absolute; inset: -64px 0 auto; height: 900px; z-index: -1;
+  background:
+    radial-gradient(600px 340px at 50% 12%, rgba(187, 154, 247, .28), transparent 70%),
+    radial-gradient(520px 320px at 22% 38%, rgba(122, 162, 247, .2), transparent 70%),
+    radial-gradient(520px 320px at 80% 36%, rgba(125, 207, 255, .14), transparent 70%);
+  -webkit-mask-image: linear-gradient(#000 55%, transparent);
+  mask-image: linear-gradient(#000 55%, transparent);
+}
+.hero::after {
+  content: ""; position: absolute; inset: -64px 0 auto; height: 900px; z-index: -1;
+  background-image: radial-gradient(rgba(240, 246, 252, .14) 1px, transparent 1px);
+  background-size: 28px 28px;
+  -webkit-mask-image: radial-gradient(ellipse 60% 55% at 50% 20%, #000 20%, transparent 75%);
+  mask-image: radial-gradient(ellipse 60% 55% at 50% 20%, #000 20%, transparent 75%);
+}
+.pill {
+  display: inline-flex; align-items: center; gap: 10px;
+  font-size: 14px; color: var(--muted);
+  padding: 6px 16px 6px 6px; border-radius: 999px;
+  background: rgba(22, 27, 34, .7); border: 1px solid var(--border);
+  transition: border-color .15s ease;
+}
+.pill:hover { border-color: var(--purple); color: var(--text); }
+.pill b {
+  font-weight: 600; font-size: 12px; color: #15181e;
+  background: linear-gradient(90deg, var(--purple), var(--blue));
+  padding: 3px 10px; border-radius: 999px;
+}
+h1 {
+  font-size: clamp(44px, 6.6vw, 84px); line-height: 1.02; letter-spacing: -.035em;
+  font-weight: 800; margin: 28px auto 24px; max-width: 1180px;
+}
+.grad {
+  background: linear-gradient(95deg, var(--purple) 5%, var(--blue) 50%, var(--cyan) 95%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.lead { font-size: clamp(18px, 2vw, 22px); color: var(--muted); max-width: 760px; margin: 0 auto; line-height: 1.5; }
+.lead strong { color: var(--text); font-weight: 600; }
+.cta { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; margin: 40px 0 28px; }
+
+/* code box */
+.cmd {
+  display: flex; align-items: center; gap: 12px;
+  max-width: 720px; margin: 0 auto;
+  background: rgba(1, 4, 9, .75); border: 1px solid var(--border);
+  border-radius: 12px; padding: 6px 6px 6px 18px;
+  font-family: var(--mono); font-size: 14px; text-align: left;
+}
+.cmd .prompt { color: var(--green); user-select: none; }
+.cmd code { flex: 1; overflow-x: auto; white-space: nowrap; color: var(--text); scrollbar-width: none; padding: 8px 0; }
+.cmd code::-webkit-scrollbar { display: none; }
+.copy {
+  flex: none; display: grid; place-items: center;
+  width: 36px; height: 36px; border-radius: 8px;
+  background: transparent; border: 1px solid transparent; color: var(--muted); cursor: pointer;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+.copy:hover { background: var(--surface-2); border-color: var(--border); color: var(--text); }
+.copy svg { width: 16px; height: 16px; fill: currentColor; }
+.copy .ok { display: none; color: var(--green); }
+.copy.done .ok { display: block; }
+.copy.done .icon { display: none; }
+.note { font-size: 14px; color: var(--faint); margin-top: 14px; }
+
+/* terminal window */
+.window {
+  position: relative; border-radius: 14px; overflow: hidden;
+  background: var(--term);
+  border: 1px solid rgba(187, 154, 247, .22);
+  box-shadow:
+    0 0 0 1px rgba(1, 4, 9, .6),
+    0 50px 140px -40px rgba(122, 162, 247, .45),
+    0 30px 80px -30px rgba(187, 154, 247, .35);
+}
+.window .bar {
+  display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 16px;
+  background: #1a1e26; border-bottom: 1px solid rgba(240, 246, 252, .06);
+  font-family: var(--mono); font-size: 12px; color: var(--faint);
+}
+.window .bar i { width: 12px; height: 12px; border-radius: 50%; background: #3b404a; }
+.window .bar i:nth-child(1) { background: #f7768e; }
+.window .bar i:nth-child(2) { background: #e0af68; }
+.window .bar i:nth-child(3) { background: #9ece6a; }
+.window .bar span { margin: 0 auto; transform: translateX(-22px); }
+.window a { display: block; padding: 6px; cursor: zoom-in; }
+/* the screenshots' corners are white: clip them at their own radius, whatever size they show at */
+.shot { border-radius: calc(2000% / var(--w)) / calc(2000% / var(--h)); }
+.hero-shot { position: relative; margin: 72px auto 0; max-width: 1180px; }
+.hero-img { --w: 2568; --h: 1416; }
+.hero-shot::before {
+  content: ""; position: absolute; left: 10%; right: 10%; top: -1px; height: 1px; z-index: 2;
+  background: linear-gradient(90deg, transparent, var(--purple), var(--cyan), transparent);
+}
+.caption { font-size: 14px; color: var(--faint); margin-top: 18px; text-align: center; }
+
+/* stats */
+.stats {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px;
+  margin: 96px 0 0; border: 1px solid var(--border-soft); border-radius: 16px; overflow: hidden;
+  background: var(--border-soft);
+}
+.stat { background: var(--bg); padding: 28px 28px 26px; }
+.stat strong { display: block; font-size: 30px; font-weight: 700; letter-spacing: -.02em; line-height: 1.2; }
+.stat span { font-size: 15px; color: var(--muted); line-height: 1.45; display: block; margin-top: 6px; }
+.stat code { font-size: 13px; color: var(--text); }
+
+/* sections */
+section { padding: 136px 0 0; }
+.eyebrow {
+  font-family: var(--mono); font-size: 13px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--purple); display: inline-flex; align-items: center; gap: 8px;
+}
+h2 {
+  font-size: clamp(36px, 4.8vw, 60px); line-height: 1.06; letter-spacing: -.03em; font-weight: 800;
+  margin: 14px 0 20px; max-width: 900px;
+}
+h3 { font-size: clamp(28px, 3.2vw, 40px); line-height: 1.1; letter-spacing: -.025em; font-weight: 750; margin: 12px 0 18px; }
+.sub { font-size: 20px; color: var(--muted); max-width: 720px; margin: 0; line-height: 1.55; }
+.center { text-align: center; }
+.center h2, .center .sub { margin-left: auto; margin-right: auto; }
+p code, li code, td code, .sub code {
+  font-size: .82em; background: rgba(110, 118, 129, .2); padding: .15em .45em; border-radius: 6px; color: var(--text);
+}
+
+/* three questions */
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 56px; }
+.card {
+  position: relative; padding: 32px; border-radius: 16px;
+  background: linear-gradient(180deg, rgba(28, 33, 41, .9), rgba(22, 27, 34, .6));
+  border: 1px solid var(--border-soft);
+  transition: border-color .2s ease, transform .2s ease;
+  overflow: hidden;
+}
+.card::before {
+  content: ""; position: absolute; inset: 0; opacity: 0; transition: opacity .3s ease;
+  background: radial-gradient(400px 200px at 0% 0%, var(--glow), transparent 70%);
+}
+.card:hover { border-color: rgba(240, 246, 252, .22); transform: translateY(-3px); }
+.card:hover::before { opacity: .16; }
+.card > * { position: relative; }
+.glyph {
+  width: 48px; height: 48px; border-radius: 12px; display: grid; place-items: center;
+  font-family: var(--mono); font-size: 22px; font-weight: 600;
+  background: var(--term); border: 1px solid var(--border); color: var(--glow);
+  box-shadow: 0 0 30px -8px var(--glow);
+}
+.card h4 { font-size: 22px; margin: 22px 0 10px; letter-spacing: -.01em; }
+.card p { margin: 0; color: var(--muted); font-size: 16px; line-height: 1.6; }
+
+/* feature rows */
+.feature { display: grid; grid-template-columns: 5fr 8fr; gap: 64px; align-items: center; padding-top: 120px; }
+.feature.flip { grid-template-columns: 8fr 5fr; }
+.feature.flip .text { order: 2; }
+.feature .text p { color: var(--muted); font-size: 18px; margin: 0 0 18px; }
+.feature .text p strong { color: var(--text); font-weight: 600; }
+.checks { list-style: none; padding: 0; margin: 22px 0 0; display: grid; gap: 12px; }
+.checks li { display: flex; gap: 12px; color: var(--muted); font-size: 16px; line-height: 1.5; }
+.checks li::before {
+  content: ""; flex: none; width: 20px; height: 20px; margin-top: 2px; border-radius: 50%;
+  background: rgba(158, 206, 106, .14) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%239ece6a' d='M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 1 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z'/%3E%3C/svg%3E") center / 12px no-repeat;
+}
+.legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+.legend span {
+  font-family: var(--mono); font-size: 13px; color: var(--muted);
+  border: 1px solid var(--border); background: var(--surface); border-radius: 999px; padding: 5px 12px;
+}
+.legend b { font-weight: 600; margin-right: 6px; }
+
+/* responsive band */
+.band {
+  margin-top: 136px; border-radius: 24px; overflow: hidden; position: relative;
+  border: 1px solid var(--border-soft);
+  background:
+    radial-gradient(700px 400px at 100% 0%, rgba(122, 162, 247, .16), transparent 70%),
+    radial-gradient(600px 400px at 0% 100%, rgba(187, 154, 247, .14), transparent 70%),
+    var(--surface);
+  display: grid; grid-template-columns: 7fr 5fr; gap: 48px; align-items: center; padding: 72px;
+}
+.band .window { max-width: 420px; justify-self: center; }
+.band p { color: var(--muted); }
+.tabs-list { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 28px; }
+.tabs-list div { background: rgba(1, 4, 9, .45); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+.tabs-list b { display: block; font-size: 15px; margin-bottom: 4px; }
+.tabs-list span { font-size: 14px; color: var(--muted); line-height: 1.5; display: block; }
+
+/* keys */
+.keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 56px; }
+.key {
+  padding: 28px; border-radius: 16px; background: var(--surface); border: 1px solid var(--border-soft);
+}
+.key.big { background: linear-gradient(160deg, rgba(187, 154, 247, .12), rgba(22, 27, 34, .9) 60%); border-color: rgba(187, 154, 247, .25); }
+.key p { margin: 14px 0 0; color: var(--muted); font-size: 16px; }
+.key p strong { color: var(--text); font-weight: 600; }
+kbd {
+  display: inline-block; font-size: 15px; font-weight: 600; line-height: 1;
+  padding: 7px 10px; border-radius: 8px; color: var(--text);
+  background: linear-gradient(180deg, #21262d, #161b22);
+  border: 1px solid var(--border); box-shadow: inset 0 -2px 0 rgba(1, 4, 9, .8);
+}
+.key.big kbd { font-size: 20px; padding: 10px 14px; }
+.more { display: flex; flex-wrap: wrap; gap: 12px 28px; margin-top: 32px; color: var(--muted); font-size: 15px; justify-content: center; }
+.more kbd { font-size: 13px; padding: 5px 8px; margin-right: 6px; }
+
+/* trust */
+.trust { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; margin-top: 56px; }
+.trust div { padding: 24px; border-radius: 14px; border: 1px solid var(--border-soft); background: var(--surface); }
+.trust svg { width: 24px; height: 24px; stroke: var(--purple); fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.trust svg.fill { fill: var(--purple); stroke: none; }
+.trust b { display: block; font-size: 17px; margin: 14px 0 8px; }
+.trust p { margin: 0; font-size: 15px; color: var(--muted); line-height: 1.55; }
+
+/* install */
+.install { max-width: 880px; margin: 56px auto 0; text-align: left; }
+.tabbar { display: flex; gap: 4px; border-bottom: 1px solid var(--border); }
+.tabbar button {
+  font: 600 15px var(--sans); color: var(--muted); background: none; border: 0; cursor: pointer;
+  padding: 12px 16px; border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.tabbar button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--orange); }
+.panel { display: none; padding-top: 24px; }
+.panel.on { display: block; }
+.code {
+  position: relative; background: var(--bg-deep); border: 1px solid var(--border); border-radius: 12px;
+  padding: 20px 64px 20px 22px; font-size: 14px; line-height: 1.8; overflow-x: auto;
+}
+.code pre { margin: 0; white-space: pre; }
+.code .copy { position: absolute; top: 10px; right: 10px; }
+.code .c { color: var(--faint); }
+.code .p { color: var(--green); user-select: none; }
+.panel p { color: var(--muted); font-size: 16px; margin: 18px 0 0; }
+
+/* final */
+.final { text-align: center; padding: 160px 0 120px; position: relative; isolation: isolate; }
+.final::before {
+  content: ""; position: absolute; inset: 0; z-index: -1;
+  background: radial-gradient(600px 300px at 50% 60%, rgba(187, 154, 247, .2), transparent 70%);
+}
+footer { border-top: 1px solid var(--border-soft); padding: 40px 0 56px; color: var(--faint); font-size: 14px; }
+footer .wrap { display: flex; gap: 24px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+footer nav { display: flex; gap: 22px; }
+footer a:hover { color: var(--text); }
+
+/* reveal */
+.js .reveal { opacity: 0; transform: translateY(24px); transition: opacity .7s ease, transform .7s cubic-bezier(.2, .7, .2, 1); }
+.js .reveal.in { opacity: 1; transform: none; }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .js .reveal { opacity: 1; transform: none; transition: none; }
+  .btn, .card { transition: none; }
+}
+
+@media (max-width: 1080px) {
+  .trust { grid-template-columns: repeat(2, 1fr); }
+  .band { grid-template-columns: 1fr; padding: 48px; }
+}
+@media (max-width: 900px) {
+  .nav-links { display: none; }
+  .stats { grid-template-columns: repeat(2, 1fr); }
+  .cards, .keys { grid-template-columns: 1fr; }
+  .feature, .feature.flip { grid-template-columns: 1fr; gap: 36px; padding-top: 96px; }
+  .feature.flip .text { order: 0; }
+  section { padding-top: 104px; }
+}
+@media (max-width: 560px) {
+  body { font-size: 17px; }
+  .hero { padding-top: 72px; }
+  .stats { grid-template-columns: 1fr; }
+  .trust, .tabs-list { grid-template-columns: 1fr; }
+  .band { padding: 32px 22px; }
+  .window .bar span { display: none; }
+  .hero-img { --w: 1128; --h: 1188; }
+  .stat { padding: 22px; }
+}
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#top" aria-label="deck"><span class="brand-mark">deck</span></a>
+    <nav class="nav-links" aria-label="Sections">
+      <a href="#why">Why deck</a>
+      <a href="#features">Features</a>
+      <a href="#keys">Keys</a>
+      <a href="#trust">Privacy</a>
+      <a href="#install">Install</a>
+    </nav>
+    <a class="btn btn-ghost btn-sm nav-cta" href="https://github.com/Casadororo/deck">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>
+      GitHub <span class="count" data-stars></span>
+    </a>
+  </div>
+</header>
+
+<main id="top">
+
+<div class="hero">
+  <div class="wrap">
+    <a class="pill reveal" href="https://github.com/Casadororo/deck/releases/latest">
+      <b>Open source</b><span data-release>MIT licensed, free forever</span>
+    </a>
+    <h1 class="reveal">Every Claude Code session.<br><span class="grad">One terminal panel.</span></h1>
+    <p class="lead reveal">deck shows the sessions of <strong>every Claude Code account on your machine</strong>: who is working, who stopped waiting for you and how much of each account's limits is left. Jump into any of them without leaving the terminal.</p>
+    <div class="cta reveal">
+      <a class="btn btn-primary" href="#install">Install deck
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8.22 2.97a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06-1.06l2.97-2.97H3.75a.75.75 0 0 1 0-1.5h7.44L8.22 4.03a.75.75 0 0 1 0-1.06Z"/></svg>
+      </a>
+      <a class="btn btn-ghost" href="https://github.com/Casadororo/deck">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
+        Star on GitHub
+      </a>
+    </div>
+    <div class="cmd reveal">
+      <span class="prompt">$</span>
+      <code id="oneliner">mkdir -p ~/.local/bin &amp;&amp; curl -fL https://github.com/Casadororo/deck/releases/latest/download/deck-x86_64-linux -o ~/.local/bin/deck &amp;&amp; chmod +x ~/.local/bin/deck</code>
+      <button class="copy" data-copy="#oneliner" aria-label="Copy the install command">
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+        <svg class="ok" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 1 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>
+      </button>
+    </div>
+    <p class="note reveal">Linux x86_64 · glibc 2.34+ · updates itself. Anywhere else, <a href="#install" style="text-decoration:underline">build it with cargo</a>.</p>
+
+    <div class="hero-shot reveal">
+      <div class="window">
+        <div class="bar"><i></i><i></i><i></i><span>deck · 140 × 36</span></div>
+        <a href="img/agents.png"><picture><source media="(max-width: 560px)" srcset="img/agents-small.png" width="1128" height="1188"><img class="shot hero-img" src="img/agents.png" width="2568" height="1416" alt="deck in a 140 x 36 terminal: on top, one card per Claude Code account with its 5-hour and weekly usage; below, the filters and every session grouped by account and repository, each with what it asks or does, its model, effort, tokens and pull requests"></picture></a>
+      </div>
+      <p class="caption">Demo data. The interface speaks Portuguese (pt-BR) for now.</p>
+    </div>
+
+    <div class="stats reveal">
+      <div class="stat"><strong>Every account</strong><span><code>~/.claude</code>, <code>~/.claude-2</code>, … or <code>$CLAUDE_CONFIG_DIR</code>, side by side.</span></div>
+      <div class="stat"><strong>Live limits</strong><span>Each account's 5-hour and weekly usage, with how it got there.</span></div>
+      <div class="stat"><strong>50 themes</strong><span>From a tmux pane to a full monitor, in the colors you like.</span></div>
+      <div class="stat"><strong>One binary</strong><span>Written in Rust. No server, no daemon, no account to create.</span></div>
+    </div>
+  </div>
+</div>
+
+<section id="why">
+  <div class="wrap center">
+    <span class="eyebrow reveal">Why deck</span>
+    <h2 class="reveal">Three questions, always answered.</h2>
+    <p class="sub reveal">With several Claude Code sessions running at once, across more than one account, it gets hard to know where to look. deck keeps the answers on screen.</p>
+    <div class="cards" style="text-align:left">
+      <div class="card reveal" style="--glow:var(--purple)">
+        <div class="glyph">◆</div>
+        <h4>Who is waiting for you?</h4>
+        <p>A session that asked something, or a pull request that got a review, shows up in a notice in the corner, and the top line counts them.</p>
+      </div>
+      <div class="card reveal" style="--glow:var(--green)">
+        <div class="glyph">⠸</div>
+        <h4>What is moving?</h4>
+        <p>Every background session (<code>claude --bg</code>) of every account, as one <code>claude agents</code> for all of them, colored by whose turn it is.</p>
+      </div>
+      <div class="card reveal" style="--glow:var(--blue)">
+        <div class="glyph"><svg viewBox="0 0 20 16" width="22" height="18" aria-hidden="true"><g fill="currentColor"><rect x="0" y="10" width="3" height="6" rx=".5"/><rect x="4.25" y="7" width="3" height="9" rx=".5"/><rect x="8.5" y="11" width="3" height="5" rx=".5"/><rect x="12.75" y="4" width="3" height="12" rx=".5"/><rect x="17" y="1" width="3" height="15" rx=".5"/></g></svg></div>
+        <h4>How much is left?</h4>
+        <p>Each account's 5-hour and weekly usage, with a sparkline of how it got there, and which account has the most room for the next session.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="features" style="padding-top:16px">
+  <div class="wrap">
+
+    <div class="feature">
+      <div class="text reveal">
+        <span class="eyebrow">Notices</span>
+        <h3>Never leave a question hanging.</h3>
+        <p>When a session stops to ask you something, deck says so in the corner, <strong>with the session and its question</strong>. <code>Ctrl+O</code> opens it, <code>Esc</code> dismisses it, and one filter shows only the sessions waiting for you.</p>
+        <div class="legend">
+          <span><b style="color:var(--purple)">◆</b>waiting for you</span>
+          <span><b style="color:var(--green)">⠸</b>working</span>
+          <span><b style="color:var(--orange)">●</b>idle</span>
+          <span><b style="color:var(--blue)">◷</b>shell running</span>
+          <span><b style="color:var(--faint)">✗</b>ended</span>
+        </div>
+      </div>
+      <div class="window reveal">
+        <div class="bar"><i></i><i></i><i></i><span>a session asked you something</span></div>
+        <a href="img/notice-waiting.png"><img class="shot" style="--w:2568;--h:1416" loading="lazy" src="img/notice-waiting.png" width="2568" height="1416" alt="deck's session list with a notice in the bottom right corner: the session Redesign Agendamento, in account 3, asks whether it can delete the old component"></a>
+      </div>
+    </div>
+
+    <div class="feature flip">
+      <div class="text reveal">
+        <span class="eyebrow">Pull requests</span>
+        <h3>Every PR, with its CI and its review.</h3>
+        <p>deck follows the pull requests each session opened or pushed to, and asks GitHub, through your <code>gh</code>, how each one is doing.</p>
+        <ul class="checks">
+          <li>CI running in yellow, failing in red, with the job that failed.</li>
+          <li>Approved, changes requested, merged or closed, as GitHub colors them.</li>
+          <li><code>P</code> lists a session's PRs; <code>p</code> opens them in the browser.</li>
+        </ul>
+      </div>
+      <div class="window reveal">
+        <div class="bar"><i></i><i></i><i></i><span>PRs of a session</span></div>
+        <a href="img/prs.png"><img class="shot" style="--w:2568;--h:1416" loading="lazy" src="img/prs.png" width="2568" height="1416" alt="The pull requests of the session BI Perf: seven PRs, each with its state (closed, merged, CI failing, CI running, approved, reviewed, in review), title, checks, review, size and author"></a>
+      </div>
+    </div>
+
+    <div class="feature">
+      <div class="text reveal">
+        <span class="eyebrow">New sessions</span>
+        <h3>Start where there's room.</h3>
+        <p><code>Space</code> starts a new background session in <strong>the account with the most room left</strong>, in the folder, model and effort you pick, without typing a path.</p>
+        <ul class="checks">
+          <li>Your recent folders, filtered as you type.</li>
+          <li>The account chosen for you, or the one you want.</li>
+          <li>Resume a session that stopped at its limit.</li>
+        </ul>
+      </div>
+      <div class="window reveal">
+        <div class="bar"><i></i><i></i><i></i><span>a new session</span></div>
+        <a href="img/new-session.png"><img class="shot" style="--w:2568;--h:1416" loading="lazy" src="img/new-session.png" width="2568" height="1416" alt="The new session bar at the bottom of deck, with the folder list open: the folder, the account chosen automatically, the model and the effort"></a>
+      </div>
+    </div>
+
+    <div class="feature flip">
+      <div class="text reveal">
+        <span class="eyebrow">Claude Code inside</span>
+        <h3>Jump in. Jump back.</h3>
+        <p><code>Enter</code> opens the session's own Claude Code (<code>claude attach</code>) right inside deck, and <code>Ctrl+Z</code> brings you back to the list.</p>
+        <p>On a wide terminal, <code>c</code> keeps Claude Code <strong>beside the list</strong>, following the session you select.</p>
+      </div>
+      <div class="window reveal">
+        <div class="bar"><i></i><i></i><i></i><span>Claude Code beside the list</span></div>
+        <a href="img/split-agents.png"><img class="shot" style="--w:2748;--h:1340" loading="lazy" src="img/split-agents.png" width="2748" height="1340" alt="deck with the session list on the left and, on the right, the details of the session boleto vencido and the panel where its Claude Code runs"></a>
+      </div>
+    </div>
+
+    <div class="feature">
+      <div class="text reveal">
+        <span class="eyebrow">Organize</span>
+        <h3>Your groups, your order.</h3>
+        <p>Put the sessions of one subject together in a group at the top, split a repository into sections, fold what you are not looking at and move a whole section with <code>Shift+↑↓</code>.</p>
+        <p>Filter by account or by period, and hide the idle and stopped ones.</p>
+      </div>
+      <div class="window reveal">
+        <div class="bar"><i></i><i></i><i></i><span>groups and sections</span></div>
+        <a href="img/agents-groups.png"><img class="shot" style="--w:2568;--h:1416" loading="lazy" src="img/agents-groups.png" width="2568" height="1416" alt="The session list with a group Release 2.14 at the top, a folded group Conciliação, and the billing repository split into a section Boletos"></a>
+      </div>
+    </div>
+
+    <div class="feature flip">
+      <div class="text reveal">
+        <span class="eyebrow">Commands</span>
+        <h3>Every command, one key away.</h3>
+        <p><code>Ctrl+P</code> lists everything you can do with the selection, each with its key. Press <code>Tab</code> on any of them to give it a new one.</p>
+        <p>Keys live in <code>~/.config/deck/keybindings.json</code>, in <strong>Claude Code's own keybindings format</strong>.</p>
+      </div>
+      <div class="window reveal">
+        <div class="bar"><i></i><i></i><i></i><span>Ctrl+P</span></div>
+        <a href="img/keys-commands.png"><img class="shot" style="--w:2172;--h:1188" loading="lazy" src="img/keys-commands.png" width="2172" height="1188" alt="The commands modal over the session list: open, create, filter, group, rename, kill, each with its key"></a>
+      </div>
+    </div>
+
+    <div class="band reveal">
+      <div>
+        <span class="eyebrow">Anywhere</span>
+        <h3>From a tmux pane to a full monitor.</h3>
+        <p>deck fits the size it gets: a whole screen, half of one, a tmux pane, even a phone's terminal held upright. It comes with 50 color themes.</p>
+        <div class="tabs-list">
+          <div><b>2 · Vitals</b><span><a href="https://github.com/victorlcampos/vitals" style="text-decoration:underline">vitals</a> inside deck: CPU, memory, disks and the Claude Code limits.</span></div>
+          <div><b>+ · Your own tabs</b><span>Any command is a tab: <code>htop</code>, <code>lazygit</code>, <code>watch kubectl get pods</code>.</span></div>
+        </div>
+      </div>
+      <div class="window">
+        <div class="bar"><i></i><i></i><i></i><span>56 × 30</span></div>
+        <a href="img/agents-small.png"><img class="shot" style="--w:1128;--h:1188" loading="lazy" src="img/agents-small.png" width="1128" height="1188" alt="deck in a narrow terminal: the usage of each account on the account's line, and the sessions below"></a>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<section id="keys">
+  <div class="wrap center">
+    <span class="eyebrow reveal">Keys</span>
+    <h2 class="reveal">Three keys lead to everything.</h2>
+    <p class="sub reveal">And <code>?</code> shows the rest. Any key can be changed.</p>
+    <div class="keys" style="text-align:left">
+      <div class="key big reveal"><kbd>Ctrl+K</kbd><p><strong>Search</strong> every session by name or by pull request.</p></div>
+      <div class="key big reveal"><kbd>Ctrl+P</kbd><p><strong>The commands</strong> for what is selected, each with its key.</p></div>
+      <div class="key big reveal"><kbd>Ctrl+D</kbd><p><strong>deck's own</strong> commands: tabs, theme and settings.</p></div>
+    </div>
+    <div class="more reveal">
+      <span><kbd>1</kbd><kbd>2</kbd>switch tabs</span>
+      <span><kbd>Enter</kbd>enter a session</span>
+      <span><kbd>Ctrl+Z</kbd>come back</span>
+      <span><kbd>c</kbd>Claude Code beside</span>
+      <span><kbd>Space</kbd>new session</span>
+      <span><kbd>Ctrl+X</kbd>twice to kill</span>
+      <span><kbd>q</kbd>quit</span>
+    </div>
+  </div>
+</section>
+
+<section id="trust">
+  <div class="wrap center">
+    <span class="eyebrow reveal">Privacy</span>
+    <h2 class="reveal">Reads a lot. Writes almost nothing.</h2>
+    <p class="sub reveal">deck runs on your machine and only talks to the places Claude Code and <code>gh</code> already talk to.</p>
+    <div class="trust" style="text-align:left">
+      <div class="reveal">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+        <b>Reads</b><p>The sessions, jobs and transcripts of the Claude Code config dirs on this machine.</p>
+      </div>
+      <div class="reveal">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/></svg>
+        <b>Asks usage</b><p>From the endpoint Claude Code's <code>/usage</code> uses, with each account's own login, only while the tab is open. The token goes to <code>curl</code> on stdin.</p>
+      </div>
+      <div class="reveal">
+        <svg class="fill" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>
+        <b>Asks GitHub</b><p>Through your <code>gh</code>, for the state of the pull requests your sessions opened.</p>
+      </div>
+      <div class="reveal">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 17 6-6-6-6M12 19h8"/></svg>
+        <b>Acts</b><p>On a session only through <code>claude</code> itself (<code>--bg</code>, <code>attach</code>, <code>rm</code>), and only when you ask.</p>
+      </div>
+      <div class="reveal">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        <b>Writes</b><p>Only its own settings, in <code>~/.config/deck/</code>. Never your logins.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap center">
+    <span class="eyebrow reveal">Install</span>
+    <h2 class="reveal">Up and running in a minute.</h2>
+    <p class="sub reveal">You need Claude Code. With <code>gh</code> logged in, deck also shows your pull requests.</p>
+    <div class="install reveal">
+      <div class="tabbar" role="tablist">
+        <button role="tab" aria-selected="true" aria-controls="p-linux" id="t-linux">Linux x86_64</button>
+        <button role="tab" aria-selected="false" aria-controls="p-cargo" id="t-cargo">From source</button>
+      </div>
+      <div class="panel on" role="tabpanel" id="p-linux" aria-labelledby="t-linux">
+        <div class="code">
+          <pre id="linux"><span class="p">$ </span>mkdir -p ~/.local/bin
+<span class="p">$ </span>curl -fL https://github.com/Casadororo/deck/releases/latest/download/deck-x86_64-linux \
+    -o ~/.local/bin/deck
+<span class="p">$ </span>chmod +x ~/.local/bin/deck
+<span class="p">$ </span>deck</pre>
+          <button class="copy" data-copy="#linux" aria-label="Copy the commands">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+            <svg class="ok" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 1 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>
+          </button>
+        </div>
+        <p>Runs on any Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+), needs <code>~/.local/bin</code> on your PATH and, from then on, updates itself, checking each download's SHA-256.</p>
+      </div>
+      <div class="panel" role="tabpanel" id="p-cargo" aria-labelledby="t-cargo">
+        <div class="code">
+          <pre id="cargo"><span class="p">$ </span>cargo install --git https://github.com/Casadororo/deck --locked
+<span class="p">$ </span>deck</pre>
+          <button class="copy" data-copy="#cargo" aria-label="Copy the commands">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+            <svg class="ok" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 1 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>
+          </button>
+        </div>
+        <p>Needs Rust 1.88 or newer (<a href="https://rustup.rs" style="text-decoration:underline">rustup.rs</a>). Built for Linux; it runs on macOS too. A deck built this way updates itself as well.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="final">
+  <div class="wrap">
+    <h2 class="reveal" style="margin:0 auto 20px">All your agents.<br><span class="grad">One glance.</span></h2>
+    <p class="sub reveal" style="margin:0 auto">Free and open source, under the MIT license.</p>
+    <div class="cta reveal">
+      <a class="btn btn-primary" href="#install">Install deck</a>
+      <a class="btn btn-ghost" href="https://github.com/Casadororo/deck/blob/main/docs/manual.md">Read the manual</a>
+    </div>
+  </div>
+</div>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <span><span class="brand-mark" style="font-size:12px;margin-right:10px">deck</span>MIT · An independent project, not affiliated with Anthropic.</span>
+    <nav aria-label="Links">
+      <a href="https://github.com/Casadororo/deck">GitHub</a>
+      <a href="https://github.com/Casadororo/deck/releases">Releases</a>
+      <a href="https://github.com/Casadororo/deck/blob/main/docs/manual.md">Manual</a>
+      <a href="https://github.com/Casadororo/deck/issues">Issues</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+// copy buttons: the text of the target, without the "$ " prompts
+document.querySelectorAll('[data-copy]').forEach(function (button) {
+  button.addEventListener('click', function () {
+    var text = document.querySelector(button.dataset.copy).textContent.replace(/^\$ /gm, '');
+    navigator.clipboard.writeText(text).then(function () {
+      button.classList.add('done');
+      setTimeout(function () { button.classList.remove('done'); }, 1600);
+    });
+  });
+});
+
+// install tabs
+var tabs = document.querySelectorAll('[role=tab]');
+tabs.forEach(function (tab) {
+  tab.addEventListener('click', function () {
+    tabs.forEach(function (other) {
+      var on = other === tab;
+      other.setAttribute('aria-selected', on);
+      document.getElementById(other.getAttribute('aria-controls')).classList.toggle('on', on);
+    });
+  });
+});
+
+// reveal on scroll
+if ('IntersectionObserver' in window) {
+  var seen = new IntersectionObserver(function (entries) {
+    entries.forEach(function (entry) {
+      if (entry.isIntersecting) { entry.target.classList.add('in'); seen.unobserve(entry.target); }
+    });
+  }, { rootMargin: '0px 0px -40px 0px' });
+  document.querySelectorAll('.reveal').forEach(function (el) { seen.observe(el); });
+} else {
+  document.querySelectorAll('.reveal').forEach(function (el) { el.classList.add('in'); });
+}
+
+// the stars and the latest release, live from GitHub; the page reads fine without them
+fetch('https://api.github.com/repos/Casadororo/deck').then(function (r) { return r.ok && r.json(); }).then(function (repo) {
+  if (repo && repo.stargazers_count) {
+    var n = repo.stargazers_count;
+    document.querySelector('[data-stars]').textContent = n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : n;
+  }
+}).catch(function () {});
+fetch('https://api.github.com/repos/Casadororo/deck/releases/latest').then(function (r) { return r.ok && r.json(); }).then(function (release) {
+  if (release && release.tag_name) {
+    document.querySelector('[data-release]').textContent = 'deck ' + release.tag_name + ' is out, MIT licensed';
+  }
+}).catch(function () {});
+</script>
+</body>
+</html>

@@ -3,10 +3,14 @@ name: Release
 # Every merge into main publishes a version of deck: .github/release.sh picks it, checks that deck
 # says it, and pushes its tag. Then the tag's GitHub release gets the deck built for Linux x86_64,
 # which `deck update` downloads with curl; elsewhere, or without curl, it builds the tag with cargo.
+# A merge that only changes the site publishes no version: every deck would update to the same code.
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "site/**"
+      - ".github/workflows/pages.yml"
 
 permissions:
   contents: write

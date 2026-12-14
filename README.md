@@ -1,5 +1,7 @@
 # deck
 
+**[casadororo.github.io/deck](https://casadororo.github.io/deck/)**
+
 Every Claude Code session of every account on your machine, in one terminal panel. See at a glance
 who is working, who stopped waiting for you and how much of each account's limits is left, and
 jump into any session's Claude Code without leaving the terminal.

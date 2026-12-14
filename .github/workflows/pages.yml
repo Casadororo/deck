@@ -1,0 +1,43 @@
+name: Pages
+
+# The site, https://casadororo.github.io/deck/: site/ with the screenshots of docs/ in img/, so the
+# site shows the same screens as the README and the manual, and a print redone there reaches it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/*.png"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time, and a running one is never cut in the middle.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          mkdir -p _site/img
+          cp -r site/. _site/
+          cp docs/*.png _site/img/
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v5
