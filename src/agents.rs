@@ -309,7 +309,12 @@ fn session(claude: &str, verb: &str, id: &str, dir: &Path) -> Result<(), String>
 /// `claude <args>` in the Claude Code account of `dir`, in `cwd` when given, given 15 s: what it
 /// printed, or what it said when it failed. The error names only the first argument and the
 /// second, never a prompt.
-fn run(claude: &str, args: &[&str], dir: &Path, cwd: Option<&Path>) -> Result<String, String> {
+pub(crate) fn run(
+    claude: &str,
+    args: &[&str],
+    dir: &Path,
+    cwd: Option<&Path>,
+) -> Result<String, String> {
     let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     let mut cmd = Command::new(claude);
     cmd.args(args)

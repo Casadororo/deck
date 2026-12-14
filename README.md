@@ -101,9 +101,9 @@ Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · 
 
 - **Reads** the sessions, jobs and transcripts of the Claude Code config dirs on this machine.
 - **Asks** each account's usage from the same endpoint Claude Code's `/usage` uses, with that
-  account's own login, only while the agents tab is open. deck only reads the login: it never
-  refreshes or writes it, and passes the token to `curl` on standard input, never on the command
-  line.
+  account's own login, only while the agents tab is open. deck never writes the login (an expired
+  one is renewed by that account's own `claude auth status`, which sends no message) and passes
+  the token to `curl` on standard input, never on the command line.
 - **Asks GitHub**, through your `gh`, for the state of the pull requests your sessions opened.
 - **Acts** on a session only through `claude` itself (`claude --bg`, `claude attach`, `claude rm`),
   when you ask.
