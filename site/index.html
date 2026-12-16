@@ -9,7 +9,7 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <meta property="og:type" content="website">
 <meta property="og:title" content="deck · Every Claude Code session, in one terminal panel">
-<meta property="og:description" content="Who is working, who is waiting for you and how much of each account's limits is left. Open source, MIT.">
+<meta property="og:description" content="Who is working, who is waiting for you and how much of each account's limits is left. Free to use, fair source.">
 <meta property="og:url" content="https://casadororo.github.io/deck/">
 <meta property="og:image" content="https://casadororo.github.io/deck/img/agents.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -399,7 +399,7 @@ footer a:hover { color: var(--text); }
 <div class="hero">
   <div class="wrap">
     <a class="pill reveal" href="https://github.com/Casadororo/deck/releases/latest">
-      <b>Open source</b><span data-release>MIT licensed, free forever</span>
+      <b>Fair source</b><span data-release>Free to use, at home and at work</span>
     </a>
     <h1 class="reveal">Every Claude Code session.<br><span class="grad">One terminal panel.</span></h1>
     <p class="lead reveal">deck shows the sessions of <strong>every Claude Code account on your machine</strong>: who is working, who stopped waiting for you and how much of each account's limits is left. Jump into any of them without leaving the terminal.</p>
@@ -672,7 +672,7 @@ footer a:hover { color: var(--text); }
 <div class="final">
   <div class="wrap">
     <h2 class="reveal" style="margin:0 auto 20px">All your agents.<br><span class="grad">One glance.</span></h2>
-    <p class="sub reveal" style="margin:0 auto">Free and open source, under the MIT license.</p>
+    <p class="sub reveal" style="margin:0 auto">Free to use, under a fair source license (FSL-1.1-MIT).</p>
     <div class="cta reveal">
       <a class="btn btn-primary" href="#install">Install deck</a>
       <a class="btn btn-ghost" href="https://github.com/Casadororo/deck/blob/main/docs/manual.md">Read the manual</a>
@@ -684,7 +684,7 @@ footer a:hover { color: var(--text); }
 
 <footer>
   <div class="wrap">
-    <span><span class="brand-mark" style="font-size:12px;margin-right:10px">deck</span>MIT · An independent project, not affiliated with Anthropic.</span>
+    <span><span class="brand-mark" style="font-size:12px;margin-right:10px">deck</span>FSL-1.1-MIT · An independent project, not affiliated with Anthropic.</span>
     <nav aria-label="Links">
       <a href="https://github.com/Casadororo/deck">GitHub</a>
       <a href="https://github.com/Casadororo/deck/releases">Releases</a>
@@ -739,7 +739,7 @@ fetch('https://api.github.com/repos/Casadororo/deck').then(function (r) { return
 }).catch(function () {});
 fetch('https://api.github.com/repos/Casadororo/deck/releases/latest').then(function (r) { return r.ok && r.json(); }).then(function (release) {
   if (release && release.tag_name) {
-    document.querySelector('[data-release]').textContent = 'deck ' + release.tag_name + ' is out, MIT licensed';
+    document.querySelector('[data-release]').textContent = 'deck ' + release.tag_name + ' is out, free to use';
   }
 }).catch(function () {});
 </script>

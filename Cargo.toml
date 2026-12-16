@@ -3,7 +3,7 @@ name = "deck"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
-license = "MIT"
+license = "FSL-1.1-MIT"
 description = "Every Claude Code session of every account on this computer, in one terminal panel"
 
 [dependencies]
