@@ -123,4 +123,7 @@ Screenshots, releases and every key in detail are in the [manual](docs/manual.md
 
 ## License
 
-[MIT](LICENSE)
+deck is fair source, under the [Functional Source License 1.1, MIT Future License](LICENSE)
+(FSL-1.1-MIT): use it, change it and run it at work, for free; just don't sell it or offer a
+competing product with it. Each version becomes MIT two years after its release. Versions up to
+0.3.7 came out under MIT and stay MIT.
