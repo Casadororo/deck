@@ -27,6 +27,9 @@ pub enum Tab {
     Fleet,
     /// vitals, the monitor of CPU, memory, disks and the AI limits, running inside deck.
     Vitals,
+    /// The switch of ttyd, deck in the browser of another computer (beta): off until turned on,
+    /// and only in the deck of this computer, not in the one ttyd opens.
+    Ttyd,
     /// A tab of yours: the command its terminal runs, and its name on the top line.
     Term {
         name: &'static str,
@@ -36,12 +39,13 @@ pub enum Tab {
 
 impl Tab {
     /// deck's own tabs, in the order it comes with; each is a context of the keys.
-    pub const ALL: [Tab; 2] = [Tab::Fleet, Tab::Vitals];
+    pub const ALL: [Tab; 3] = [Tab::Fleet, Tab::Vitals, Tab::Ttyd];
 
     pub fn name(self) -> &'static str {
         match self {
             Tab::Fleet => "agents",
             Tab::Vitals => "vitals",
+            Tab::Ttyd => "ttyd",
             Tab::Term { name, .. } => name,
         }
     }
@@ -51,9 +55,10 @@ impl Tab {
         Tab::ALL.into_iter().find(|tab| tab.name() == name)
     }
 
-    /// Whether the tab is a terminal, vitals or yours: its keys go to it once you enter it.
+    /// Whether the tab takes the screen under the top line, without the agents' list: a terminal,
+    /// vitals or yours, whose keys go to it once you enter it, or ttyd's switch.
     pub fn terminal(self) -> bool {
-        matches!(self, Tab::Vitals | Tab::Term { .. })
+        matches!(self, Tab::Vitals | Tab::Ttyd | Tab::Term { .. })
     }
 
     /// The tab of a line of `~/.config/deck/tabs`: deck's own by its name, or yours, `name:
@@ -99,8 +104,8 @@ impl Tab {
 }
 
 /// The tabs in the order of the file's lines, each on unless its line starts with `-`, deck's own
-/// that it leaves out at the end, on, and each name once: the first tab of a name, and never one
-/// of yours with the name of one of deck's.
+/// that it leaves out at the end, on but ttyd, a beta, and each name once: the first tab of a
+/// name, and never one of yours with the name of one of deck's.
 pub fn parse_tabs(lines: &str) -> Vec<(Tab, bool)> {
     let mut tabs: Vec<(Tab, bool)> = Vec::new();
     let parsed = lines.lines().filter_map(|line| {
@@ -115,7 +120,7 @@ pub fn parse_tabs(lines: &str) -> Vec<(Tab, bool)> {
         }
         Tab::parse(line).map(|tab| (tab, on))
     });
-    for (tab, on) in parsed.chain(Tab::ALL.map(|tab| (tab, true))) {
+    for (tab, on) in parsed.chain(Tab::ALL.map(|tab| (tab, tab != Tab::Ttyd))) {
         let own = matches!(tab, Tab::Term { .. }) && Tab::named(tab.name()).is_some();
         if !own && !tabs.iter().any(|(other, _)| other.name() == tab.name()) {
             tabs.push((tab, on));
@@ -281,6 +286,8 @@ pub struct View<'a> {
     pub term: Option<AgentPane<'a>>,
     /// The modal that offers to install vitals, while open: true once `cargo install` runs.
     pub offer: Option<bool>,
+    /// ttyd's service as its tab last read it.
+    pub ttyd: Option<&'a crate::ttyd::State>,
     /// Whether the bar beside the list holds the agent's Claude Code, saved; off, the list is alone
     /// at any size, as in a narrow tmux pane beside other tools.
     pub claude: bool,
@@ -736,6 +743,10 @@ fn draw_term(frame: &mut Frame, view: &View) -> Drawn {
                 frame.set_cursor_position(cursor);
             }
         }
+        None if view.tab == Tab::Ttyd => {
+            let text = ttyd_lines(view.ttyd.cloned().unwrap_or_default(), width, p);
+            frame.render_widget(Paragraph::new(text), room);
+        }
         None => {
             let said = match view.tab {
                 Tab::Term { command, .. } => format!("⏎ roda aqui {command}"),
@@ -760,6 +771,47 @@ fn draw_term(frame: &mut Frame, view: &View) -> Drawn {
         agent: view.term.is_some(),
         split: false,
     }
+}
+
+/// The ttyd tab: whether its service runs, the page Tailscale publishes, and what Enter does.
+fn ttyd_lines(state: crate::ttyd::State, width: usize, p: &Palette) -> Vec<Line<'static>> {
+    let mut head = vec![Span::raw("  ")];
+    head.push(if state.on {
+        Span::styled("● ligado", Style::new().fg(p.green).bold())
+    } else {
+        Span::styled("● desligado", p.muted().bold())
+    });
+    match state.address.as_ref().filter(|_| state.on) {
+        Some(address) => head.push(Span::styled(
+            format!("   {address}"),
+            Style::new().fg(p.accent).bold(),
+        )),
+        None => head.push(Span::styled("   ttyd · beta", p.muted())),
+    }
+    let said = match (state.installed, state.on, state.address.is_some()) {
+        (_, true, true) => {
+            "Abra esse endereço no navegador do outro computador: cada página abre um deck só \
+             dela, e o Tailscale a mostra só aos seus aparelhos. ⏎ desliga o ttyd e tira a \
+             página do Tailscale."
+        }
+        (_, true, false) => {
+            "O ttyd roda só neste computador, em http://127.0.0.1:7681: sem o Tailscale, outro \
+             computador não chega a ele. ⏎ desliga o ttyd."
+        }
+        (false, false, _) => {
+            "O ttyd não está instalado. No Ubuntu, sudo apt install ttyd; ou baixe-o de \
+             github.com/tsl0922/ttyd/releases para uma pasta do PATH."
+        }
+        (true, false, _) => {
+            "⏎ liga o ttyd, e o deck abre no navegador de outro computador, pelo Tailscale, só nos \
+             seus aparelhos. Ele segue ligado quando o deck fecha, e volta com o computador."
+        }
+    };
+    [
+        vec![Line::from(""), Line::from(head), Line::from("")],
+        paragraph(said, "  ", width, p.muted()),
+    ]
+    .concat()
 }
 
 /// vitals as it looks, with made-up readings: what `vitals` draws of its demo in 60 x 14, in the
@@ -948,6 +1000,10 @@ fn about(tab: Tab) -> &'static str {
              você. Ligada, lê as sessões a cada 2 s e, com a aba aberta, o uso das contas."
         }
         Tab::Vitals => "O monitor de CPU, memória, swap, discos e limites de IA, o vitals do PATH.",
+        Tab::Ttyd => {
+            "Beta: liga e desliga o ttyd, que abre o deck no navegador de outro computador, pelo \
+             Tailscale. Só no deck deste computador, não no que o navegador abre."
+        }
         Tab::Term { .. } => "",
     }
 }
@@ -1048,6 +1104,8 @@ fn draw_tabs_menu(frame: &mut Frame, view: &View, menu: &TabsMenu) -> Vec<(Rect,
             ("desligada", p.muted())
         } else if matches!(tab, Tab::Term { .. }) {
             ("comando", Style::new().fg(p.cyan))
+        } else if tab == Tab::Ttyd {
+            ("beta", Style::new().fg(p.yellow))
         } else {
             ("do deck", p.muted())
         };
@@ -2733,6 +2791,12 @@ fn footer(view: &View, width: usize, most: u16, p: &Palette, split: bool) -> Vec
             fixed("Esc", "voltar", "voltar", 6),
             fixed("digite", "filtrar", "filtrar", 3),
         ]
+    } else if view.tab == Tab::Ttyd {
+        match view.ttyd {
+            Some(state) if state.on => vec![fixed("⏎", "desligar o ttyd", "desligar", 9)],
+            Some(state) if !state.installed => Vec::new(),
+            _ => vec![fixed("⏎", "ligar o ttyd", "ligar", 9)],
+        }
     } else if term {
         // A terminal tab says its own keys over this line, as vitals its t.
         vec![fixed("⏎", &entering, "entrar", 9)]
@@ -3738,6 +3802,7 @@ pub(crate) mod tests {
             glimpse: None,
             term: None,
             offer: None,
+            ttyd: None,
             // Today's layout at every size: the split has tests of its own.
             claude: false,
             help: false,
@@ -3775,7 +3840,8 @@ pub(crate) mod tests {
         );
         let names: Vec<(&str, bool)> = tabs.iter().map(|(tab, on)| (tab.name(), *on)).collect();
         // Yours where the file puts them, a - before the ones off, deck's it leaves out at the end
-        // and on, each name once; the tabs that left deck, as semana and boards, nowhere.
+        // and on but ttyd, a beta, each name once; the tabs that left deck, as semana and boards,
+        // nowhere.
         assert_eq!(
             names,
             [
@@ -3785,6 +3851,7 @@ pub(crate) mod tests {
                 ("btop", true),
                 ("logs", false),
                 ("vitals", true),
+                ("ttyd", false),
             ]
         );
         assert_eq!(
@@ -3797,9 +3864,10 @@ pub(crate) mod tests {
         assert_eq!(tabs[3].0.line(), "btop: /usr/bin/btop --utf-force");
         assert_eq!(
             parse_tabs(""),
-            Tab::ALL.map(|tab| (tab, true)).to_vec(),
-            "nothing written: deck's, on"
+            Tab::ALL.map(|tab| (tab, tab != Tab::Ttyd)).to_vec(),
+            "nothing written: deck's, on but ttyd"
         );
+        assert_eq!(parse_tabs("ttyd\n")[0], (Tab::Ttyd, true), "turned on");
         // A colon inside the command is not a name.
         assert_eq!(Tab::parse("ssh host:/tmp").unwrap().name(), "ssh");
         // The top line shows the ones on, numbered among them.
@@ -4292,6 +4360,51 @@ pub(crate) mod tests {
             let tabs = size.0 < 100 || line.starts_with(" deck    1 agents   2 vitals ");
             assert!(tabs && line.contains("◆ 2"), "{size:?}: {line}");
         }
+    }
+
+    #[test]
+    fn the_ttyd_tab_says_whether_it_is_on_where_its_page_is_and_what_enter_does() {
+        let snap = demo();
+        let tabs = [Tab::Fleet, Tab::Vitals, Tab::Ttyd];
+        let shows = |state: crate::ttyd::State| {
+            let shown = View {
+                tab: Tab::Ttyd,
+                tabs: &tabs,
+                ttyd: Some(&state),
+                ..view(&snap)
+            };
+            words(&screen(&shown, (118, 20)))
+        };
+        let off = shows(crate::ttyd::State {
+            installed: true,
+            ..Default::default()
+        });
+        assert!(
+            off.contains("● desligado ttyd · beta") && off.contains("⏎ liga o ttyd"),
+            "{off}"
+        );
+        assert!(off.contains("⏎ ligar o ttyd"), "the footer: {off}");
+        let on = shows(crate::ttyd::State {
+            installed: true,
+            on: true,
+            address: Some("https://pc.tail1.ts.net:8443".into()),
+        });
+        assert!(
+            on.contains("● ligado https://pc.tail1.ts.net:8443")
+                && on.contains("⏎ desligar o ttyd"),
+            "{on}"
+        );
+        let alone = shows(crate::ttyd::State {
+            installed: true,
+            on: true,
+            address: None,
+        });
+        assert!(alone.contains("sem o Tailscale"), "{alone}");
+        let missing = shows(crate::ttyd::State::default());
+        assert!(
+            missing.contains("O ttyd não está instalado") && !missing.contains("⏎ ligar"),
+            "{missing}"
+        );
     }
 
     #[test]
@@ -5185,6 +5298,34 @@ pub(crate) mod tests {
         };
         modal.tabs_menu = Some(&new);
         picture("tabs-new-118x30", &modal, (118, 30), dir.as_deref());
+        // ttyd, the beta: off in the tabs' modal until turned on there; then its tab, off and on,
+        // with the page Tailscale publishes.
+        let all = [(Tab::Fleet, true), (Tab::Vitals, true), (Tab::Ttyd, false)];
+        let on = super::shown(&all);
+        let menu = TabsMenu {
+            at: 2,
+            ..TabsMenu::default()
+        };
+        let mut modal = fleet_view(&fleet_snap, &accounts, Some(&boleto));
+        (modal.palette, modal.claude, modal.tabs, modal.all) = (tokyo, true, &on, &all);
+        modal.tabs_menu = Some(&menu);
+        picture("tabs-ttyd-118x30", &modal, (118, 30), dir.as_deref());
+        let tabs = [Tab::Fleet, Tab::Vitals, Tab::Ttyd];
+        let off = crate::ttyd::State {
+            installed: true,
+            ..Default::default()
+        };
+        let on = crate::ttyd::State {
+            on: true,
+            address: Some("https://ana-desktop.tail1a2b3c.ts.net:8443".into()),
+            ..off.clone()
+        };
+        for (name, state) in [("ttyd-118x30", &off), ("ttyd-on-118x30", &on)] {
+            let mut shown = fleet_view(&fleet_snap, &accounts, Some(&boleto));
+            (shown.palette, shown.claude, shown.tab, shown.tabs) = (tokyo, true, Tab::Ttyd, &tabs);
+            shown.ttyd = Some(state);
+            picture(name, &shown, (118, 30), dir.as_deref());
+        }
 
         // Ctrl+P on a session, with deck's own keys: the commands, most without a key, and Tab,
         // which gives the one chosen the key pressed next, as the footer then asks.

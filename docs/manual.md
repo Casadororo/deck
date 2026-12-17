@@ -316,6 +316,38 @@ Outra tecla fecha a pergunta, e uma instalação em andamento segue.
 
 ![A aba agents numa tela de 150 x 34 com a aba vitals apagada na linha de cima e, no meio, a pergunta: o que o vitals mostra, uma foto dele com CPU, memória, swap, discos e os limites do Claude e do Codex, e embaixo «O vitals não está instalado. Instalar?», com y instala com cargo install e outra tecla fecha](vitals-offer.png)
 
+## ttyd: o deck no navegador de outro computador (beta)
+
+A aba ttyd abre o deck deste computador no navegador de outro, sem SSH. Ela vem desligada: ligue-a
+no `Ctrl+D`, em Abas, e ela ganha um número na linha de cima.
+
+![O modal de abas numa tela de 118 x 30, com a linha ttyd escolhida e riscada, desligada, e à direita: Beta: liga e desliga o ttyd, que abre o deck no navegador de outro computador, pelo Tailscale. Só no deck deste computador, não no que o navegador abre.](tabs-ttyd.png)
+
+A aba só liga e desliga o [ttyd](https://github.com/tsl0922/ttyd), que mostra um programa do
+terminal numa página da web. O `Enter` grava um serviço do usuário no systemd, na pasta do deck, e o
+liga. Esse serviço roda o ttyd, que escuta só este computador e abre um deck novo para cada página
+que se conecta, com as mesmas sessões, grupos e configurações, porque o deck guarda tudo em disco.
+Fechar a página fecha só o deck dela. O serviço segue ligado quando o deck que o ligou fecha, e volta
+sozinho depois que o computador reinicia, quando você entra na sua conta.
+
+![A aba ttyd desligada numa tela de 118 x 30: ● desligado, ttyd · beta, e ⏎ liga o ttyd, e o deck abre no navegador de outro computador, pelo Tailscale, só nos seus aparelhos; embaixo, ⏎ ligar o ttyd](ttyd.png)
+
+Se o computador tem o [Tailscale](https://tailscale.com), o `Enter` também publica a página na porta
+8443 da sua rede do Tailscale, que só os seus aparelhos alcançam, e a aba mostra o endereço. No outro
+computador, entre no Tailscale com a mesma conta e abra esse endereço. Abra-o como aplicativo, pelo
+ícone de instalar da barra do Chrome, para atalhos como `Ctrl+K` e `Ctrl+P` irem ao deck, e não ao
+navegador. O ttyd só aceita conexões de páginas do próprio endereço, então um site aberto no seu
+navegador não consegue digitar no deck.
+
+![A aba ttyd ligada: ● ligado e o endereço https://ana-desktop.tail1a2b3c.ts.net:8443, e Abra esse endereço no navegador do outro computador; embaixo, ⏎ desligar o ttyd](ttyd-on.png)
+
+O `Enter` de novo desliga o serviço e tira a página do Tailscale. O deck que o navegador abre não tem
+a aba ttyd, porque desligá-la de lá fecharia a própria página.
+
+Precisa do ttyd no `PATH` (no Ubuntu, `sudo apt install ttyd`) e do systemd, então funciona só no
+Linux. O pacote do Ubuntu liga, ao instalar, um serviço próprio na mesma porta 7681, com uma tela de
+login. Desligue-o antes com `sudo systemctl disable --now ttyd`, ou o da aba não sobe.
+
 ## Suas abas: um comando do terminal numa aba
 
 As abas são módulos: cada uma liga e desliga, as do deck também, e qualquer comando do terminal
@@ -788,6 +820,9 @@ As suas escolhas ficam em `~/.config/deck/` (ou `$XDG_CONFIG_HOME/deck/`), cada 
 - `keybindings.json`: as teclas que você deu aos comandos, no formato do Claude Code, com um
   contexto por aba, gravadas pelo `Tab` do `Ctrl+P` e do `Ctrl+D`, pelo `deck keys` ou à mão
   ([teclas](#teclas)). Sem o arquivo, só as que o deck traz. Os decks abertos o releem a cada 2 s.
+- `deck-ttyd.service`: o serviço do ttyd, gravado pelo `Enter` da [aba ttyd](#ttyd-o-deck-no-navegador-de-outro-computador-beta)
+  ao ligá-lo. O systemd do usuário o liga pela pasta do deck, e o `Enter` que o desliga tira essa
+  ligação.
 
 `--print` e `--svg` mostram o tema, a aba, o painel de detalhes e as teclas gravados, a tela que o
 deck abriria, mas não gravam nada. Nada mais é gravado, fora o próprio executável, que o

@@ -171,6 +171,10 @@ pub fn fixed(tab: Tab) -> &'static [(&'static str, &'static str)] {
             ),
             ("Ctrl+C", "sair"),
         ],
+        Tab::Ttyd => &[
+            ("⏎", "liga ou desliga o ttyd, o deck no navegador"),
+            ("Ctrl+C", "sair"),
+        ],
         Tab::Term { .. } => &[
             ("⏎  Tab", "entra na aba: as teclas vão para o comando dela"),
             (
