@@ -13,11 +13,15 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::agy::Provider;
+
 /// Lines kept above the screen, for the mouse wheel to scroll back to.
 const SCROLLBACK: usize = 2000;
 
 pub struct Embed {
-    /// The agent's session: what `claude attach` took.
+    /// Which agent CLI runs in this terminal pane.
+    pub provider: Provider,
+    /// The agent's session: what `claude attach` or `agy --conversation` took.
     pub id: String,
     pub name: String,
     /// The keys go to the agent; without focus they go to deck, and the pane only shows.
@@ -95,16 +99,47 @@ impl Embed {
         Self::spawn(command, id, name, (rows, cols))
     }
 
+    /// `agy <args>` in a terminal of `rows` x `cols`, in the Antigravity directory `agy_dir`
+    /// (and in `cwd` when given): `agy --conversation <id>` for a session, `agy agentview` for an
+    /// account.
+    pub fn agy(
+        args: &[&str],
+        id: &str,
+        name: &str,
+        agy_dir: &Path,
+        cwd: Option<&Path>,
+        (rows, cols): (u16, u16),
+    ) -> io::Result<Self> {
+        let mut command = CommandBuilder::new("agy");
+        command.args(args);
+        crate::agy::apply_pty_env(&mut command, agy_dir);
+        let mut embed = Self::spawn_in(command, id, name, cwd, (rows, cols))?;
+        embed.provider = Provider::Agy;
+        Ok(embed)
+    }
+
     pub fn spawn(
+        command: CommandBuilder,
+        id: &str,
+        name: &str,
+        size: (u16, u16),
+    ) -> io::Result<Self> {
+        Self::spawn_in(command, id, name, None, size)
+    }
+
+    fn spawn_in(
         mut command: CommandBuilder,
         id: &str,
         name: &str,
+        cwd: Option<&Path>,
         (rows, cols): (u16, u16),
     ) -> io::Result<Self> {
         let (rows, cols) = (rows.max(2), cols.max(10));
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        if let Ok(dir) = std::env::current_dir() {
+        if let Some(dir) = cwd.filter(|dir| dir.is_dir()) {
+            command.cwd(dir);
+        } else if let Ok(dir) = std::env::current_dir() {
             command.cwd(dir);
         }
         let pair = native_pty_system()
@@ -135,6 +170,7 @@ impl Embed {
                 }
             })?;
         Ok(Self {
+            provider: Provider::Claude,
             id: id.to_string(),
             name: name.to_string(),
             focused: true,
@@ -531,6 +567,7 @@ mod tests {
         assert!(encode_mouse(moved, none, (0, 0), Mode::ButtonMotion, Encoding::Sgr).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn shows_what_a_program_writes_and_answers_what_it_asks() {
         let mut command = CommandBuilder::new("sh");

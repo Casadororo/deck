@@ -2,12 +2,13 @@
 
 Tudo o que o deck faz, tecla por tecla. Para o que ele é e como começar, veja o [README](../README.md).
 
-As sessões do Claude Code de todas as contas desta máquina, num painel do terminal: quem trabalha,
-quem parou esperando você, quanto sobra dos limites de cada conta e os PRs em que cada sessão
-trabalhou, e o Claude Code de qualquer uma delas, aberto dentro do deck, sem sair do terminal. Tudo
-vem do disco e dos processos desta máquina, do endereço do `/usage` do Claude Code e do GitHub, pelo
-seu `gh` ([de onde vem cada coisa](#de-onde-vem-cada-coisa)). Responde ao tamanho do painel e tem os
-50 temas do vitals.
+As sessões do Claude Code e do Antigravity (`agy` / Gemini) de todas as contas desta máquina, num
+painel do terminal: quem trabalha, quem parou esperando você, quanto sobra dos limites de cada
+conta e os PRs em que cada sessão trabalhou, e a sessão de qualquer uma delas (`claude attach` ou
+`agy --conversation`), aberta dentro do deck, sem sair do terminal. Tudo vem do disco e dos
+processos desta máquina, do endereço do `/usage` do Claude Code, do `agy usage --json` e do
+GitHub, pelo seu `gh` ([de onde vem cada coisa](#de-onde-vem-cada-coisa)). Responde ao tamanho do
+painel e tem os 50 temas do vitals.
 
 Cada comando tem a tecla dele (`espaço` começa uma sessão, `c` mostra ou esconde o Claude Code ao
 lado, `Ctrl+R` renomeia, `P` mostra os PRs…), e você troca qualquer uma pelo próprio deck ou no
@@ -58,10 +59,13 @@ passar nada.
 
 ## Agents: todas as sessões de todas as contas
 
-A aba `1` junta numa tela as contas do Claude Code que o deck lê (`~/.claude`, `~/.claude-2`,
-`~/.claude-3`…), cada uma com o próprio `claude agents`, e as sessões de todas elas.
+A aba `1` junta numa tela as contas do Claude Code (`~/.claude`, `~/.claude-2`, `~/.claude-3`…) e
+as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-cli-*` ou
+`$ANTIGRAVITY_APP_DATA_DIR`), com os limites e todas as sessões de cada uma.
 
 ![A aba agents num terminal de 140 x 36: em cima, um cartão por conta, ana@acme.dev, ana@acme.ai e ana@acme.io, cada um na cor dela, com a organização, o plano, o gráfico das últimas 5 horas do limite de 5 horas e o dos últimos 7 dias do da semana, com quanto falta para cada um zerar, e as sessões por estado, e a de mais folga marcada; embaixo, a linha de filtros e as sessões de cada conta por repositório, billing, agents e portal: o nome, o que ela pergunta ou faz e, à direita, o modelo, o esforço, os tokens, os PRs em que ela trabalhou e há quanto tempo mudou](agents.png)
+
+![A aba agents com contas do Claude Code e do agy / Gemini juntas, num terminal de 140 x 36: o cartão agy mostra o e-mail logado, Antigravity · Gemini, os limites de 5 horas e da semana e as sessões dela; na lista, os modelos Gemini (neon 4, carbon 4), esforço, tokens e PRs aparecem ao lado das sessões do Claude Code](agents-agy.png)
 
 - **Um cartão por conta**, na cor dela: quem está logado, o plano, quanto foi do limite de 5 horas
   e do da semana, com quanto falta para zerar, um gráfico de cada um (as últimas 5 horas e os
@@ -158,12 +162,13 @@ A aba `1` junta numa tela as contas do Claude Code que o deck lê (`~/.claude`, 
 
   ![A aba agents com o Ctrl+K e #4171 digitado na busca: só BI Perf, da conta 3, no portal, que trabalhou nesse PR, e embaixo 7 sessões fora dos filtros](search.png)
 
-- **Cada sessão abre na própria conta.** `Enter` abre dentro do deck o `claude attach` da sessão,
-  com o `CLAUDE_CONFIG_DIR` da conta dela, como na
+- **Cada sessão abre na própria conta.** `Enter` abre dentro do deck o `claude attach` de uma
+  sessão do Claude Code (com o `CLAUDE_CONFIG_DIR` da conta dela) ou o `agy --conversation <id>`
+  de uma sessão do `agy` (com o `ANTIGRAVITY_APP_DATA_DIR` quando diferente do padrão), como na
   [sessão dentro do deck](#o-claude-code-da-sessão-dentro-do-deck): `Ctrl+Z` volta para a lista,
   `Tab` volta para a sessão e `Esc` a fecha. Na linha de uma conta, o `Enter` abre o
-  `claude agents` dela. Com o Claude Code ao lado da lista, a sessão escolhida aparece ao lado, com
-  os detalhes em cima e o Claude Code dela embaixo, que acompanha a seleção.
+  `claude agents` ou o `agy agentview` dela. Com o painel ao lado da lista, a sessão escolhida
+  aparece ao lado, com os detalhes em cima e o terminal dela embaixo, acompanhando a seleção.
 - **Criar uma sessão nova** (`espaço`), como o `claude agents` começa uma: uma caixa no lugar do
   rodapé para escrever o pedido, que quebra entre palavras onde a caixa acaba, como no Claude Code
   (`Alt+Enter`, ou `Shift+Enter`, quebra a linha, e `↑↓` anda entre elas), e, embaixo, onde e como
@@ -194,15 +199,25 @@ A aba `1` junta numa tela as contas do Claude Code que o deck lê (`~/.claude`, 
 
   ![A caixa de nova sessão com a pasta acesa e a lista dela por cima da tela, saindo do valor da pasta para cima, sobre a caixa: digite para filtrar, 6 de 6, /home/ana/code/portal acesa e marcada com ✓, depois billing, agents, legal, app e o repositório vizinho vitals; embaixo, a pasta, a conta auto → 1 ana@acme.dev, que cabe, o modelo opus e o esforço xhigh, cada um com ▾](new-session.png)
 
+  Ao escolher uma conta do `agy`, o select de modelo muda automaticamente para os modelos Gemini
+  (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-helium`,
+  `gemini-pro-orchestrator-neon` e `gemini-pro-orchestrator`), com o padrão salvo à parte em
+  `~/.config/deck/agy-session`, e o `Enter` inicia `agy -p <pedido> --model ...` (e `--effort`
+  quando escolhido) na pasta selecionada.
+
+  ![A caixa de nova sessão com uma conta do agy escolhida e a lista de modelos Gemini aberta por cima da tela: gemini-4-neon marcada com ✓, seguida de gemini-4-carbon, gemini-4-hydrogen, gemini-helium, gemini-pro-orchestrator-neon e gemini-pro-orchestrator](new-session-agy.png)
+
   ![A caixa de nova sessão recusada numa pasta em que o Claude Code ainda não confia: o pedido Adicione um filtro na agenda continua nela; embaixo, pasta /home/ana/code/legal, conta 2 ana@acme.ai, que pode não caber, e o aviso de rodar cd ~/code/legal && CLAUDE_CONFIG_DIR=~/.claude-2 claude, aceitar e dar enter de novo](new-session-untrusted.png)
 
   ![A aba agents depois do Ctrl+S: a caixa fechou, e o rodapé diz Space guardado e pedido guardado: espaço o abre de novo](new-session-kept.png)
 
 - **Renomear** (`Ctrl+R`), como no `claude agents`: o nome vira um campo na própria linha da
   sessão, com o cursor no fim, e o rodapé diz `Renomeando «nome» · Enter renomeia · Esc cancela`.
-  O `Enter` dá o novo com o `/rename` do próprio Claude Code, digitado no `claude attach` dela (o
-  aberto ao lado da lista, ou um só para isso, que sai em seguida), na conta dela. A sessão segue,
-  mesmo trabalhando. Uma sessão aberta num terminal se renomeia lá, com `/rename`.
+  No Claude Code, o `Enter` dá o novo nome com o `/rename` digitado no `claude attach` dela (o
+  aberto ao lado da lista, ou um só para isso, que sai em seguida), na conta dela; no `agy`, envia
+  `UpdateConversation` ao daemon local (ou atualiza `annotations/<id>.pbtxt` quando o daemon não
+  está aberto). A sessão segue, mesmo trabalhando. Uma sessão interativa do Claude Code aberta num
+  terminal se renomeia lá, com `/rename`.
 
   ![A aba agents com Ctrl+R na sessão Redesign Agendamento: o nome virou um campo sublinhado na própria linha, Redesign da agenda, com o cursor depois de da, e o rodapé diz Renomeando «Redesign Agendamento» · Enter renomeia · Esc cancela](rename.png)
 
@@ -223,10 +238,11 @@ A aba `1` junta numa tela as contas do Claude Code que o deck lê (`~/.claude`, 
 
 - **Retomar.** Uma sessão parada no limite da conta mostra `⏸`, quando o limite zera e o cartão
   diz quantas pararam. **Retomar**, no `Ctrl+P`, a retoma na hora, se o limite já zerou, ou agenda
-  a retomada para quando ele zerar, enquanto o deck estiver aberto; de novo, desagenda. Retomar
-  digita `continue` num `claude attach` da própria sessão, como você faria, e sai: ela segue a
-  mesma sessão, com a conversa, o modelo e o esforço dela, sem outra ao lado. Uma sessão parada
-  por outro motivo volta com `claude respawn`.
+  a retomada para quando ele zerar, enquanto o deck estiver aberto; de novo, desagenda. No Claude
+  Code, retomar digita `continue` num `claude attach` da própria sessão, como você faria, e sai (e
+  uma sessão parada por outro motivo volta com `claude respawn`); no `agy`, roda
+  `agy --conversation <id> -p continue` na pasta da conversa. Ela segue a mesma sessão, com a
+  conversa, o modelo e o esforço dela, sem outra ao lado.
 - **As mesmas sessões do agent view.** As de cada conta são as que o `claude agents` dela lista:
   todas as de background que ele guarda, rodando, paradas, terminadas ou que falharam, por mais
   antigas que sejam (as encerradas com ✗, e o cartão da conta as conta). As que terminaram mas
@@ -278,10 +294,12 @@ tirá-lo da lista`); o segundo, em até 3 s e com a mesma sessão escolhida, mat
 tecla desiste, e escolher **Matar** no `Ctrl+P` é o primeiro. A operação roda fora do desenho da
 tela.
 
-A sessão, rodando ou já encerrada, sai pelo `claude rm`, na conta dela, como no `Ctrl+X` do
-`claude agents`: ele encerra o processo, se ainda houver um, e apaga a sessão e o worktree dela.
-Num worktree com commits que não subiram, o Claude Code recusa, e o rodapé mostra o que ele disse:
-nada é descartado.
+No Claude Code, a sessão, rodando ou já encerrada, sai pelo `claude rm`, na conta dela, como no
+`Ctrl+X` do `claude agents`: ele encerra o processo, se ainda houver um, e apaga a sessão e o
+worktree dela. Num worktree com commits que não subiram, o Claude Code recusa, e o rodapé mostra o
+que ele disse: nada é descartado. No `agy`, com um daemon ativo, o `Ctrl+X` arquiva a conversa via
+`UpdateConversation` (e o `X` a desarquiva na hora); sem daemon ativo, remove com
+`agy conversations clean --yes <id>`.
 
 **Trazer de volta** (`agent:recover`, `X`) abre a lista das sessões que o `Ctrl+X` matou, a última
 primeiro, com o nome, o repositório, a conta e há quanto tempo morreu; embaixo, a pasta, o modelo e
@@ -513,14 +531,15 @@ decks abertos, que releem o arquivo antes de cada conferência.
 ## Usar
 
 ```sh
-deck                               # todas as contas do Claude Code
-deck --claude-dir ~/.claude-2      # só esta (repetível)
-deck --theme "tokyo night"         # e fica salvo; veja --list-themes
-deck --links terminal              # onde abrir os links, e fica salvo
-deck --print                       # uma tela em texto e sai ($COLUMNS x $LINES)
-deck --svg tela.svg                # a mesma tela em SVG, com as cores do tema
-deck keys                          # cada comando e as teclas dele
-deck update                        # a versão mais nova
+deck                                          # todas as contas do Claude Code e do agy
+deck --claude-dir ~/.claude-2                 # só esta do Claude Code (repetível)
+deck --agy-dir ~/.gemini/antigravity-cli      # só esta do agy / Gemini (repetível; --gemini-dir)
+deck --theme "tokyo night"                    # e fica salvo; veja --list-themes
+deck --links terminal                         # onde abrir os links, e fica salvo
+deck --print                                  # uma tela em texto e sai ($COLUMNS x $LINES)
+deck --svg tela.svg                           # a mesma tela em SVG, com as cores do tema
+deck keys                                     # cada comando e as teclas dele
+deck update                                   # a versão mais nova
 ```
 
 Rode `deck --help` para todas as opções.
@@ -688,6 +707,16 @@ só lê: nada do que ele lê é gravado de volta, e numa sessão ele só age pel
   conta lista, só as de background. Uma sessão só conta como viva se o processo ainda é o mesmo
   que gravou o arquivo (mesmo horário de início), porque arquivos sobrevivem a um crash e pids são
   reaproveitados.
+- **Sessões do Antigravity (`agy` / Gemini).** O deck lê as pastas de dados do `agy`
+  (`$ANTIGRAVITY_APP_DATA_DIR`, `$ANTIGRAVITY_DATA_DIR`, `~/.gemini/antigravity-cli`,
+  `~/.gemini/antigravity-cli-*`): conversa ao vivo via RPC HTTP+JSON `ConversationService`
+  (`ListConversations`) nos daemons anunciados em `daemon/*.json`, títulos e estado de arquivo em
+  `annotations/<id>.pbtxt`, pasta de trabalho e pedidos em `history.jsonl`, e último turno, modelo,
+  esforço, perguntas (`ask_question` / aprovações), shells em background, tokens (incluindo
+  subagentes ligados por `sender=<id>`) e PRs (`gh pr` / `git push`) em
+  `brain/<id>/.system_generated/logs/transcript.jsonl`. O e-mail e os limites de 5 horas e da
+  semana dos modelos Gemini vêm de `agy login --status` e `agy usage --json`, a cada 5 min
+  enquanto a aba agents está aberta.
 - **Abre na hora.** A primeira tela vem com as sessões, lidas só no fim de cada transcript. A
   leitura inteira deles, para os PRs e os tokens dos subagentes, quase 1 s na primeira vez, roda
   numa thread, e dali em diante cada volta só lê o que foi escrito desde a anterior. O `--print` e
@@ -779,8 +808,11 @@ As suas escolhas ficam em `~/.config/deck/` (ou `$XDG_CONFIG_HOME/deck/`), cada 
   `g`.
 - `recent`: o período das sessões, `tudo`, `hoje` ou `semana`, gravado a cada `h`.
 - `limits`: onde ficam os limites das contas, `cards`, `lines` ou `hidden`, gravado a cada `l`.
-- `session`: o modelo e o esforço da sessão nova (`opus xhigh`), gravados a cada `←→` neles. Sem o
-  arquivo, `opus` e o padrão do Claude Code.
+- `session`: o modelo e o esforço da sessão nova do Claude Code (`opus xhigh`), gravados a cada
+  `←→` neles. Sem o arquivo, `opus` e o padrão do Claude Code.
+- `agy-session`: o modelo e o esforço da sessão nova do `agy` (`gemini-4-neon high`), gravados a
+  cada `←→` quando uma conta do `agy` está escolhida. Sem o arquivo, `gemini-4-neon` e o padrão
+  do `agy`.
 - `account`: a conta da sessão nova, pelo número (`2`), ou `auto`, a de mais folga. Sem o arquivo,
   `auto`.
 - `killed`: as sessões que o `Ctrl+X` matou, as 50 últimas, um JSON por linha, que o `X` traz de

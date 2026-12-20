@@ -1,8 +1,9 @@
-//! deck: every Claude Code session of every account on this computer, in the terminal. Who waits
-//! for you, who works and on which pull requests, how much of each account's limits went, and
-//! each session's own Claude Code, opened inside deck.
+//! deck: every Claude Code and Antigravity (`agy` / Gemini) session of every account on this
+//! computer, in the terminal. Who waits for you, who works and on which pull requests, how much of
+//! each account's limits went, and each session's own CLI, opened inside deck.
 
 mod agents;
+mod agy;
 mod embed;
 mod field;
 mod fleet;
@@ -53,16 +54,19 @@ struct Armed {
 const FOLLOW: Duration = Duration::from_millis(300);
 
 const HELP: &str = "\
-deck: as sessões do Claude Code de todas as contas desta máquina
+deck: as sessões do Claude Code e do agy (Gemini) de todas as contas desta máquina
 
-Uso: deck [--claude-dir <pasta>]... [--theme <nome>] [--list-themes]
+Uso: deck [--claude-dir <pasta>]... [--agy-dir <pasta>]... [--theme <nome>] [--list-themes]
             [--print | --svg <arquivo>]
      deck update [--check] [--quiet]
      deck keys [<tecla> <ação|null> [aba]]
      deck --version
 
-  --claude-dir <pasta>  lê só esta pasta do Claude Code (repetível); sem ela, lê
-                        $CLAUDE_CONFIG_DIR, ~/.claude e toda ~/.claude-* com sessões
+  --claude-dir <pasta>  lê só esta pasta do Claude Code (repetível); sem nenhuma opção de
+                        pasta, lê $CLAUDE_CONFIG_DIR, ~/.claude, ~/.claude-* e o agy
+  --agy-dir <pasta>     lê esta pasta do Antigravity CLI / Gemini (repetível; sinônimo:
+                        --gemini-dir); sem ela, lê $ANTIGRAVITY_APP_DATA_DIR e
+                        ~/.gemini/antigravity-cli*
   --theme <nome>        tema de cores, como tokyo-night, dracula ou gruvbox; fica salvo
   --links <modo>        browser abre nesta máquina (padrão); terminal mostra links para
                         Ctrl+clique no terminal local. Fica salvo por máquina.
@@ -133,6 +137,7 @@ const PAGE: usize = 10;
 
 /// A new name for an agent, or a session, being written on its own line.
 struct RenameDraft {
+    provider: agy::Provider,
     id: String,
     dir: PathBuf,
     old: String,
@@ -250,9 +255,17 @@ struct App {
     rename: Option<RenameDraft>,
 }
 
-/// How a Claude Code starts in deck: `claude <args>`, its id and name, the account of its folder,
-/// and the size of its terminal.
-type Start = fn(&[&str], &str, &str, &Path, (u16, u16)) -> io::Result<embed::Embed>;
+/// How an agent CLI starts in deck: `claude <args>` or `agy <args>`, its id and name, the
+/// account folder, optional working directory, and the size of its terminal.
+type Start = fn(
+    agy::Provider,
+    &[&str],
+    &str,
+    &str,
+    &Path,
+    Option<&Path>,
+    (u16, u16),
+) -> io::Result<embed::Embed>;
 
 /// What is left for the loop to do after a key has changed the app.
 #[derive(Debug, PartialEq)]
@@ -331,8 +344,11 @@ impl App {
             room: Rect::new(0, 0, 80, 24),
             split: false,
             follow: (None, None),
-            attach: |args, id, name, dir, size| {
-                embed::Embed::claude(args, id, name, dir, is_default_dir(dir), size)
+            attach: |provider, args, id, name, dir, cwd, size| match provider {
+                agy::Provider::Claude => {
+                    embed::Embed::claude(args, id, name, dir, is_default_dir(dir), size)
+                }
+                agy::Provider::Agy => embed::Embed::agy(args, id, name, dir, cwd, size),
             },
             claude,
             help: false,
@@ -434,6 +450,7 @@ impl App {
                 .as_ref()
                 .filter(|_| !self.tab.terminal())
                 .map(|embed| ui::AgentPane {
+                    provider: embed.provider,
                     screen: embed.screen(),
                     name: &embed.name,
                     focused: embed.focused,
@@ -464,6 +481,7 @@ impl App {
                 .and_then(|(tab, _)| self.terms.get(tab))
                 .map(embed::Embed::screen),
             term: self.terms.get(&self.tab).map(|pane| ui::AgentPane {
+                provider: pane.provider,
                 screen: pane.screen(),
                 name: &pane.name,
                 focused: pane.focused,
@@ -633,14 +651,24 @@ impl App {
             .as_ref()
             .and_then(|pick| ui::fleet::find(&self.accounts, &self.snap.sessions, pick));
         match picked {
-            Some((account, None)) => add(
-                format!("Abrir o claude agents da conta {}", account.label),
-                enter,
-            ),
-            Some((account, Some(session))) if session.background => add(
-                format!("Abrir a sessão {} (conta {})", session.name, account.label),
-                enter,
-            ),
+            Some((account, None)) => {
+                let label = match account.provider {
+                    agy::Provider::Claude => {
+                        format!("Abrir o claude agents da conta {}", account.label)
+                    }
+                    agy::Provider::Agy => {
+                        format!("Abrir o agy agentview ({})", account.label)
+                    }
+                };
+                add(label, enter);
+            }
+            Some((account, Some(session))) if session.background => {
+                let acct = match account.provider {
+                    agy::Provider::Claude => format!("conta {}", account.label),
+                    agy::Provider::Agy => account.label.clone(),
+                };
+                add(format!("Abrir a sessão {} ({acct})", session.name), enter);
+            }
             _ => {}
         }
         // On a group's line, or a section's: folding it, its name, and its level.
@@ -1009,9 +1037,20 @@ impl App {
         let command = match tab {
             ui::Tab::Vitals => portable_pty::CommandBuilder::new(self.vitals.as_ref()?),
             ui::Tab::Term { command, .. } => {
-                let mut sh = portable_pty::CommandBuilder::new("sh");
-                sh.args(["-c", command]);
-                sh
+                #[cfg(windows)]
+                let mut shell = {
+                    let mut cmd = portable_pty::CommandBuilder::new("cmd");
+                    cmd.args(["/C", command]);
+                    cmd
+                };
+                #[cfg(not(windows))]
+                let mut shell = {
+                    let mut sh = portable_pty::CommandBuilder::new("sh");
+                    sh.args(["-c", command]);
+                    sh
+                };
+                let _ = &mut shell;
+                shell
             }
             _ => return None,
         };
@@ -1381,8 +1420,7 @@ impl App {
         self.attach_agent(&agent)
     }
 
-    /// An account's `claude agents`, its own list of sessions, inside deck: where one starts in it,
-    /// or stops.
+    /// An account's `claude agents` or `agy agentview`, its own list of sessions, inside deck.
     fn open_agents(&mut self, dir: &Path) -> Option<String> {
         let account = self.accounts.iter().find(|account| account.dir == dir)?;
         let id = format!("agents {}", dir.display());
@@ -1390,31 +1428,66 @@ impl App {
             embed.focus(true);
             return None;
         }
-        let name = format!("claude agents · conta {}", account.label);
-        self.start(&["agents"], &id, &name, dir)
+        let provider = account.provider;
+        let (args, name): (&[&str], String) = match provider {
+            agy::Provider::Claude => (
+                &["agents"],
+                format!("claude agents · conta {}", account.label),
+            ),
+            agy::Provider::Agy => (&["agentview"], format!("agy agentview · {}", account.label)),
+        };
+        self.start(provider, args, &id, &name, dir, None)
     }
 
-    /// The agent's `claude attach`, with the keys, where the last frame left room for it.
+    /// The agent's `claude attach` or `agy --conversation`, with the keys, where the last frame
+    /// left room for it.
     fn attach_agent(&mut self, agent: &scan::Agent) -> Option<String> {
-        self.start(
-            &["attach", &agent.id],
-            &agent.id,
-            &agent.name,
-            &agent.claude_dir,
-        )
+        match agent.provider {
+            agy::Provider::Claude => self.start(
+                agy::Provider::Claude,
+                &["attach", &agent.id],
+                &agent.id,
+                &agent.name,
+                &agent.claude_dir,
+                None,
+            ),
+            agy::Provider::Agy => self.start(
+                agy::Provider::Agy,
+                &["--conversation", &agent.session],
+                &agent.id,
+                &agent.name,
+                &agent.claude_dir,
+                Some(&agent.cwd),
+            ),
+        }
     }
 
-    /// `claude <args>` in the account of `dir`, in a terminal of its own where the last frame left
-    /// room for it. The one open before ends first: only its terminal, the session goes on.
-    fn start(&mut self, args: &[&str], id: &str, name: &str, dir: &Path) -> Option<String> {
+    /// `claude <args>` or `agy <args>` in the account of `dir`, in a terminal of its own where
+    /// the last frame left room for it. The one open before ends first: only its terminal, the
+    /// session goes on.
+    fn start(
+        &mut self,
+        provider: agy::Provider,
+        args: &[&str],
+        id: &str,
+        name: &str,
+        dir: &Path,
+        cwd: Option<&Path>,
+    ) -> Option<String> {
         self.embed = None;
         let size = (self.room.height, self.room.width);
-        match (self.attach)(args, id, name, dir, size) {
+        match (self.attach)(provider, args, id, name, dir, cwd, size) {
             Ok(embed) => {
                 self.embed = Some(embed);
                 None
             }
-            Err(error) => Some(format!("claude {}: {error}", args.join(" "))),
+            Err(error) => {
+                let cli = match provider {
+                    agy::Provider::Claude => "claude",
+                    agy::Provider::Agy => "agy",
+                };
+                Some(format!("{cli} {}: {error}", args.join(" ")))
+            }
         }
     }
 
@@ -1528,7 +1601,11 @@ impl App {
         };
         let changed = embed.pump() || changed;
         if let Some(why) = embed.ended.take() {
-            self.message = Some(format!("claude attach de {} {why}", embed.name));
+            let what = match embed.provider {
+                agy::Provider::Claude => "claude attach",
+                agy::Provider::Agy => "agy",
+            };
+            self.message = Some(format!("{what} de {} {why}", embed.name));
             self.embed = None;
             return true;
         }
@@ -1579,6 +1656,7 @@ impl App {
             ));
         }
         self.rename = Some(RenameDraft {
+            provider: agent.provider,
             id: agent.id.clone(),
             dir: agent.claude_dir.clone(),
             old: agent.name.clone(),
@@ -1609,13 +1687,17 @@ impl App {
                     return Next::Draw;
                 }
                 let said = format!("«{}» agora se chama «{name}»", draft.old);
-                match self.embed.as_mut().filter(|embed| embed.id == draft.id) {
-                    Some(embed) => {
+                match (
+                    draft.provider,
+                    self.embed.as_mut().filter(|embed| embed.id == draft.id),
+                ) {
+                    (agy::Provider::Claude, Some(embed)) => {
                         agents::type_rename(embed, &name);
                         self.message = Some(said);
                     }
-                    None => {
+                    _ => {
                         let rename = agents::Session::Rename {
+                            provider: draft.provider,
                             id: draft.id,
                             dir: draft.dir,
                             name,
@@ -1647,9 +1729,15 @@ impl App {
             return Next::Draw;
         };
         let target = if agent.background {
-            agents::Stop::Remove {
-                id: agent.id.clone(),
-                dir: agent.claude_dir.clone(),
+            match agent.provider {
+                agy::Provider::Claude => agents::Stop::Remove {
+                    id: agent.id.clone(),
+                    dir: agent.claude_dir.clone(),
+                },
+                agy::Provider::Agy => agents::Stop::AgyArchive {
+                    session: agent.session.clone(),
+                    dir: agent.claude_dir.clone(),
+                },
             }
         } else if agent.activity == scan::Activity::Gone {
             self.message = Some("esse agente já encerrou".into());
@@ -1670,6 +1758,7 @@ impl App {
             return Next::Stop(armed.target);
         }
         let dead = (!agent.session.is_empty()).then(|| saved::Dead {
+            provider: agent.provider,
             at: 0,
             name: agent.name.clone(),
             session: agent.session.clone(),
@@ -1694,7 +1783,9 @@ impl App {
         self.stopping = None;
         let dying = self.dying.take();
         self.message = Some(match (answer, dying) {
-            (Ok(said), Some(dead)) => {
+            (Ok(said), Some(dead))
+                if dead.provider == agy::Provider::Claude || !said.contains("removida do agy") =>
+            {
                 let dead = saved::Dead {
                     at: scan::now(),
                     ..dead
@@ -1708,7 +1799,7 @@ impl App {
                     (Ok(()), None) => said,
                 }
             }
-            (Ok(said), None) => said,
+            (Ok(said), _) => said,
             (Err(error), _) => error,
         });
     }
@@ -1750,6 +1841,7 @@ impl App {
         };
         let dead = menu.dead[menu.selected].clone();
         let session = agents::Session::Recover {
+            provider: dead.provider,
             session: dead.session.clone(),
             dir: dead.dir,
             cwd: dead.cwd,
@@ -2400,20 +2492,28 @@ impl App {
     /// others. One put away with Ctrl+S comes back as it was.
     fn new_session(&mut self) -> Option<String> {
         if self.accounts.is_empty() {
-            return Some("nenhuma conta do Claude Code para a sessão".into());
+            return Some("nenhuma conta do Claude Code nem do agy para a sessão".into());
         }
         if let Some(kept) = self.agents.kept.take() {
             self.agents.draft = Some(kept);
             return None;
         }
         let folders = self.folders(self.chosen_folder().into_iter().collect());
-        let (model, effort) = self.saved.choice();
         // The account of the last one, while it is still one of deck's; else auto.
         let account = self.saved.account().and_then(|label| {
             self.accounts
                 .iter()
                 .position(|account| account.label == label)
         });
+        let auto = ui::fleet::roomiest(&self.accounts, &self.snap.sessions, self.snap.now);
+        let provider = account
+            .or(auto)
+            .and_then(|at| self.accounts.get(at))
+            .map_or(agy::Provider::Claude, |a| a.provider);
+        let (model, effort) = match provider {
+            agy::Provider::Claude => self.saved.choice(),
+            agy::Provider::Agy => self.saved.agy_choice(),
+        };
         self.agents.draft = Some(ui::fleet::Draft {
             folders,
             account,
@@ -2469,6 +2569,7 @@ impl App {
         };
         let before = (draft.model, draft.effort);
         let account = draft.account;
+        let before_provider = ui::fleet::draft_provider(draft, &self.accounts, auto);
         let did = select_key(draft, key, &self.accounts, auto);
         let fields = ui::fleet::Draft::FIELDS;
         let step = |field: usize, ahead: bool| cycle(field, fields, ahead);
@@ -2496,12 +2597,24 @@ impl App {
             },
             _ => {}
         }
-        // The model, the effort and the account stay for the next session, also after deck
-        // restarts.
-        if let Some(draft) = self.agents.draft.as_ref()
-            && (draft.model, draft.effort) != before
-        {
-            self.message = self.saved.save_choice(draft.model, draft.effort).err();
+        // Switching between a Claude Code account and an `agy` account loads that provider's saved
+        // model and effort so the index always matches the provider's model list.
+        if let Some(draft) = self.agents.draft.as_mut() {
+            let now_provider = ui::fleet::draft_provider(draft, &self.accounts, auto);
+            if now_provider != before_provider {
+                let (model, effort) = match now_provider {
+                    agy::Provider::Claude => self.saved.choice(),
+                    agy::Provider::Agy => self.saved.agy_choice(),
+                };
+                draft.model = model;
+                draft.effort = effort;
+            } else if (draft.model, draft.effort) != before {
+                self.message = match now_provider {
+                    agy::Provider::Claude => self.saved.save_choice(draft.model, draft.effort),
+                    agy::Provider::Agy => self.saved.save_agy_choice(draft.model, draft.effort),
+                }
+                .err();
+            }
         }
         if let Some(draft) = self.agents.draft.as_ref()
             && draft.account != account
@@ -2530,14 +2643,20 @@ impl App {
             .get(draft.folder)
             .cloned()
             .or_else(|| std::env::current_dir().ok())?;
+        let models = ui::fleet::models_for(account.provider);
+        let model = models.get(draft.model).copied().unwrap_or(models[0]);
         let session = agents::Session::New {
+            provider: account.provider,
             dir: account.dir.clone(),
             cwd,
-            model: ui::fleet::MODELS[draft.model].into(),
+            model: model.into(),
             effort: (draft.effort > 0).then(|| ui::fleet::EFFORTS[draft.effort].into()),
             prompt: draft.prompt.text.trim().into(),
         };
-        let said = format!("começando a sessão na conta {}…", account.label);
+        let said = match account.provider {
+            agy::Provider::Claude => format!("começando a sessão na conta {}…", account.label),
+            agy::Provider::Agy => format!("começando a sessão no {}…", account.label),
+        };
         let said = self.run_session(session, said);
         if let Some(draft) = self.agents.draft.as_mut() {
             draft.starting = self.starting.is_some();
@@ -2597,9 +2716,16 @@ impl App {
             }
             None if session.activity == scan::Activity::Gone && session.background => {
                 let said = format!("trazendo {} de volta…", session.name);
-                let respawn = agents::Session::Respawn {
-                    id: session.id.clone(),
-                    dir: session.claude_dir.clone(),
+                let respawn = match session.provider {
+                    agy::Provider::Claude => agents::Session::Respawn {
+                        id: session.id.clone(),
+                        dir: session.claude_dir.clone(),
+                    },
+                    agy::Provider::Agy => agents::Session::AgyContinue {
+                        session: session.session.clone(),
+                        dir: session.claude_dir.clone(),
+                        cwd: session.cwd.clone(),
+                    },
                 };
                 self.run_session(respawn, said)
             }
@@ -3234,9 +3360,16 @@ impl App {
 
 /// A session stopped at its limit, continued under its own id.
 fn continued(session: &scan::Agent) -> agents::Session {
-    agents::Session::Continue {
-        id: session.id.clone(),
-        dir: session.claude_dir.clone(),
+    match session.provider {
+        agy::Provider::Claude => agents::Session::Continue {
+            id: session.id.clone(),
+            dir: session.claude_dir.clone(),
+        },
+        agy::Provider::Agy => agents::Session::AgyContinue {
+            session: session.session.clone(),
+            dir: session.claude_dir.clone(),
+            cwd: session.cwd.clone(),
+        },
     }
 }
 
@@ -3276,8 +3409,9 @@ const VITALS_GIT: &str = "https://github.com/victorlcampos/vitals";
 
 /// The `vitals` on the PATH, the one a terminal would run.
 fn find_vitals() -> Option<PathBuf> {
+    let bin = format!("vitals{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("vitals"))
+        .map(|dir| dir.join(&bin))
         .find(|path| path.is_file())
 }
 
@@ -3322,7 +3456,8 @@ fn stepped<T: Clone + PartialEq>(lines: &[T], at: Option<&T>, delta: isize) -> O
 }
 
 fn main() -> io::Result<()> {
-    let mut dirs = Vec::new();
+    let mut claude_explicit = Vec::new();
+    let mut agy_explicit = Vec::new();
     let mut print = false;
     let mut svg = None;
     let mut chosen = None;
@@ -3337,8 +3472,12 @@ fn main() -> io::Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--claude-dir" => match args.next() {
-                Some(dir) => dirs.push(PathBuf::from(dir)),
+                Some(dir) => claude_explicit.push(PathBuf::from(dir)),
                 None => return usage("--claude-dir precisa de uma pasta"),
+            },
+            "--agy-dir" | "--gemini-dir" => match args.next() {
+                Some(dir) => agy_explicit.push(PathBuf::from(dir)),
+                None => return usage("--agy-dir precisa de uma pasta"),
             },
             "--print" => print = true,
             "--svg" => match args.next() {
@@ -3374,10 +3513,27 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let dirs = if dirs.is_empty() { claude_dirs() } else { dirs };
+    let sources: Vec<(PathBuf, agy::Provider)> =
+        if claude_explicit.is_empty() && agy_explicit.is_empty() {
+            claude_dirs()
+                .into_iter()
+                .map(|dir| (dir, agy::Provider::Claude))
+                .chain(agy::dirs().into_iter().map(|dir| (dir, agy::Provider::Agy)))
+                .collect()
+        } else {
+            claude_explicit
+                .into_iter()
+                .map(|dir| (dir, agy::Provider::Claude))
+                .chain(
+                    agy_explicit
+                        .into_iter()
+                        .map(|dir| (dir, agy::Provider::Agy)),
+                )
+                .collect()
+        };
     let mut app = App::new(Saved { dir: saved::dir() }, chosen);
-    app.accounts = fleet::Account::of(&dirs);
-    let mut scanner = Scanner::new(dirs);
+    app.accounts = fleet::Account::of_sources(&sources);
+    let mut scanner = Scanner::with_sources(sources);
     if let Some(mode) = link_mode.filter(|_| !print) {
         app.saved.save_links(mode).map_err(io::Error::other)?;
     }
@@ -3709,18 +3865,30 @@ fn open_all(links: &[String]) -> String {
 
 /// Opens a link in the browser, without waiting for it.
 fn launch(url: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
     };
-    let mut child = Command::new(opener)
-        .arg(url)
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("{opener}: {error}"))?;
+        .map_err(|error| format!("navegador: {error}"))?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }
@@ -3732,7 +3900,7 @@ fn claude_dirs() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .into_iter()
         .collect();
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = agy::home_dir() {
         let mut found: Vec<PathBuf> = std::fs::read_dir(&home)
             .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
             .unwrap_or_default();
@@ -3758,7 +3926,15 @@ fn claude_dirs() -> Vec<PathBuf> {
 }
 
 fn is_default_dir(dir: &Path) -> bool {
-    std::env::var_os("HOME").is_some_and(|home| Path::new(&home).join(".claude") == dir)
+    agy::home_dir().is_some_and(|home| {
+        let default = home.join(".claude");
+        default == dir
+            || dir
+                .canonicalize()
+                .ok()
+                .zip(default.canonicalize().ok())
+                .is_some_and(|(a, b)| a == b)
+    })
 }
 
 fn print_screen(app: &App, svg: Option<&Path>) -> io::Result<()> {
@@ -3872,6 +4048,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_keys_are_the_agents_while_it_has_them_and_ctrl_z_gives_them_back() {
         // ponytail: on GitHub's hosted runners the bytes written to the pty never reach `od`
@@ -4210,6 +4387,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_vitals_tab_runs_vitals_and_without_it_offers_to_install_it() {
         let dir = scratch("vitals");
@@ -4292,14 +4470,24 @@ mod tests {
         let dir = scratch("fleet-enter");
         let mut app = open(&dir);
         // A program in a terminal of its own that says what deck ran, and in which account.
-        app.attach = |args, id, name, dir, size| {
-            let mut command = portable_pty::CommandBuilder::new("sh");
-            let said = format!(
-                "echo claude {} em {}; exec cat",
-                args.join(" "),
-                dir.display()
-            );
-            command.args(["-c", &said]);
+        app.attach = |provider, args, id, name, dir, _cwd, size| {
+            let cli = match provider {
+                agy::Provider::Claude => "claude",
+                agy::Provider::Agy => "agy",
+            };
+            let said = format!("{cli} {} em {}", args.join(" "), dir.display());
+            #[cfg(windows)]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("cmd");
+                cmd.args(["/C", &format!("echo {said} & more")]);
+                cmd
+            };
+            #[cfg(not(windows))]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("sh");
+                cmd.args(["-c", &format!("echo {said}; exec cat")]);
+                cmd
+            };
             embed::Embed::spawn(command, id, name, size)
         };
         let wait = |app: &mut App, text: &str| {
@@ -4752,9 +4940,19 @@ mod tests {
     fn a_session_that_starts_waiting_shows_in_a_corner_until_esc_or_answered_and_ctrl_o_opens_it() {
         let dir = scratch("notice");
         let mut app = open(&dir);
-        app.attach = |_, id, name, _, size| {
-            let mut command = portable_pty::CommandBuilder::new("sh");
-            command.args(["-c", "exec cat"]);
+        app.attach = |_, _, id, name, _, _, size| {
+            #[cfg(windows)]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("cmd");
+                cmd.args(["/C", "more"]);
+                cmd
+            };
+            #[cfg(not(windows))]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("sh");
+                cmd.args(["-c", "exec cat"]);
+                cmd
+            };
             embed::Embed::spawn(command, id, name, size)
         };
         fleet(&mut app);
@@ -5206,6 +5404,149 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let app = open(&dir);
         assert_eq!(THEMES[app.theme].name, "Dracula");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_sessions_support_new_session_attach_rename_archive_and_recover() {
+        let dir = scratch("agy-app");
+        let mut app = open(&dir);
+        app.run = |session| Ok(format!("{session:?}"));
+        app.attach = |provider, args, id, name, dir, _cwd, size| {
+            let cli = match provider {
+                agy::Provider::Claude => "claude",
+                agy::Provider::Agy => "agy",
+            };
+            let said = format!("{cli} {} em {}", args.join(" "), dir.display());
+            #[cfg(windows)]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("cmd");
+                cmd.args(["/C", &format!("echo {said} & more")]);
+                cmd
+            };
+            #[cfg(not(windows))]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("sh");
+                cmd.args(["-c", &format!("echo {said}; exec cat")]);
+                cmd
+            };
+            let mut embed = embed::Embed::spawn(command, id, name, size)?;
+            embed.provider = provider;
+            Ok(embed)
+        };
+        let claude_dir = PathBuf::from("/home/ana/.claude");
+        let agy_dir = PathBuf::from("/home/ana/.gemini/antigravity-cli");
+        app.accounts = fleet::Account::of_sources(&[
+            (claude_dir.clone(), agy::Provider::Claude),
+            (agy_dir.clone(), agy::Provider::Agy),
+        ]);
+        let mut agy_session = scan::Agent::made_up(
+            "3ab36954-4270-49ef-9908-d22b05c74c87",
+            "Deck Agy",
+            Activity::Working,
+        );
+        agy_session.provider = agy::Provider::Agy;
+        agy_session.claude_dir = agy_dir.clone();
+        agy_session.cwd = PathBuf::from("/home/ana/code/deck");
+        agy_session.session = agy_session.id.clone();
+        app.set(Snapshot {
+            sessions: vec![agy_session.clone()],
+            ..Snapshot::default()
+        });
+        press(&mut app, KeyCode::Char('1'));
+
+        // Space -> switch account to agy -> model list switches to Gemini models.
+        app.act(keys::Action::New);
+        let draft = app.agents.draft.as_mut().unwrap();
+        draft.folders = vec![PathBuf::from("/home/ana/code/deck")];
+        typing(&mut app, "Integrar Gemini");
+        press(&mut app, KeyCode::Tab); // folder
+        press(&mut app, KeyCode::Tab); // account: auto -> 1 -> agy
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.agents.draft.as_ref().unwrap().account, Some(1));
+        press(&mut app, KeyCode::Tab); // model: gemini-4-neon -> gemini-4-carbon
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Tab); // effort: padrão -> low
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+        let said = app.starting.take().unwrap().recv().unwrap().unwrap();
+        assert!(
+            said.starts_with("New")
+                && said.contains("provider: Agy")
+                && said.contains("\"gemini-4-carbon\"")
+                && said.contains("Some(\"low\")")
+                && said.contains("\"Integrar Gemini\""),
+            "{said}"
+        );
+        app.agents.draft = None;
+
+        // Enter on the agy session attaches with `agy --conversation <uuid>`.
+        app.picked = Some(Pick::Session(agy_dir.clone(), agy_session.id.clone()));
+        press(&mut app, KeyCode::Enter);
+        let wait = |app: &mut App, text: &str| {
+            let start = Instant::now();
+            let seen = |app: &App| app.embed.as_ref().map(|embed| embed.screen().contents());
+            while !seen(app).is_some_and(|seen| seen.contains(text))
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                app.pump();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                seen(app).unwrap_or_default().contains(text),
+                "expected {text:?} in {:?}",
+                seen(app)
+            );
+        };
+        wait(
+            &mut app,
+            "agy --conversation 3ab36954-4270-49ef-9908-d22b05c74c87",
+        );
+        assert_eq!(app.embed.as_ref().unwrap().provider, agy::Provider::Agy);
+        app.press(ctrl('z'));
+        press(&mut app, KeyCode::Esc);
+
+        // Enter on the agy account opens `agy agentview`.
+        app.picked = Some(Pick::Account(agy_dir.clone()));
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app, "agy agentview");
+        app.press(ctrl('z'));
+        press(&mut app, KeyCode::Esc);
+
+        // Ctrl+R renames the agy session via Session::Rename { provider: Agy }.
+        app.picked = Some(Pick::Session(agy_dir.clone(), agy_session.id.clone()));
+        app.press(ctrl('r'));
+        typing(&mut app, " v2");
+        press(&mut app, KeyCode::Enter);
+        let said = app.starting.take().unwrap().recv().unwrap().unwrap();
+        assert!(
+            said.starts_with("Rename")
+                && said.contains("provider: Agy")
+                && said.contains("Deck Agy v2"),
+            "{said}"
+        );
+
+        // Ctrl+X twice archives the agy session and buries it; X recovers it.
+        assert_eq!(app.press(ctrl('x')), Next::Draw);
+        let next = app.press(ctrl('x'));
+        assert!(matches!(
+            next,
+            Next::Stop(agents::Stop::AgyArchive { ref session, .. }) if session == &agy_session.id
+        ));
+        app.stopped(Ok("conversa 3ab36954 arquivada no agy".into()));
+        // Remove from live snapshot so X shows it as recoverable.
+        app.set(Snapshot::default());
+        press(&mut app, KeyCode::Char('X'));
+        assert!(app.killed.is_some());
+        press(&mut app, KeyCode::Enter);
+        let said = app.starting.take().unwrap().recv().unwrap().unwrap();
+        assert!(
+            said.starts_with("Recover")
+                && said.contains("provider: Agy")
+                && said.contains(&agy_session.id),
+            "{said}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

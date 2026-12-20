@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::agy::Provider;
 use crate::scan::{now, parse_iso};
 
 /// The address Claude Code's `/usage` asks, and the beta header it sends with its login.
@@ -25,7 +26,10 @@ const TICK: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Default)]
 pub struct Account {
-    /// "1" for ~/.claude, "2" for ~/.claude-2, else the folder's name: how the fleet calls it.
+    /// Which CLI owns this account: Claude Code or Antigravity (`agy` / Gemini).
+    pub provider: Provider,
+    /// "1" for ~/.claude, "2" for ~/.claude-2, "agy" for ~/.gemini/antigravity-cli, else the
+    /// folder's name: how the fleet calls it.
     pub label: String,
     pub dir: PathBuf,
     /// ~/.claude, the account Claude Code runs in without CLAUDE_CONFIG_DIR.
@@ -72,29 +76,62 @@ pub struct Window {
 
 impl Account {
     /// The accounts of the Claude Code folders deck reads, ~/.claude first and then by number.
+    #[cfg(test)]
     pub fn of(dirs: &[PathBuf]) -> Vec<Account> {
-        let mut accounts: Vec<Account> = dirs
+        let sources: Vec<(PathBuf, Provider)> = dirs
             .iter()
-            .map(|dir| {
-                let name = dir.file_name().unwrap_or_default().to_string_lossy();
-                let label = match name.strip_prefix(".claude-") {
-                    _ if name == ".claude" => "1".to_string(),
-                    Some(number) => number.to_string(),
-                    None => name.to_string(),
-                };
-                Account {
-                    label,
-                    default: crate::is_default_dir(dir),
-                    dir: dir.clone(),
-                    ..Account::default()
+            .map(|dir| (dir.clone(), Provider::Claude))
+            .collect();
+        Self::of_sources(&sources)
+    }
+
+    /// The accounts of every Claude Code and Antigravity (`agy`) folder deck reads: Claude Code
+    /// accounts first (by number), then `agy` accounts (`agy`, `agy-2`, …).
+    pub fn of_sources(sources: &[(PathBuf, Provider)]) -> Vec<Account> {
+        let mut accounts: Vec<Account> = sources
+            .iter()
+            .map(|(dir, provider)| match provider {
+                Provider::Claude => {
+                    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                    let label = match name.strip_prefix(".claude-") {
+                        _ if name == ".claude" => "1".to_string(),
+                        Some(number) => number.to_string(),
+                        None => name.to_string(),
+                    };
+                    Account {
+                        provider: Provider::Claude,
+                        label,
+                        default: crate::is_default_dir(dir),
+                        dir: dir.clone(),
+                        ..Account::default()
+                    }
                 }
+                Provider::Agy => Account {
+                    provider: Provider::Agy,
+                    label: crate::agy::account_label(dir),
+                    default: crate::agy::is_default_dir(dir),
+                    dir: dir.clone(),
+                    org: Some("Antigravity".into()),
+                    plan: Some("Gemini".into()),
+                    ..Account::default()
+                },
             })
             .collect();
         accounts.sort_by_key(|account| {
-            (
-                account.label.parse().unwrap_or(u32::MAX),
-                account.label.clone(),
-            )
+            let group = match account.provider {
+                Provider::Claude => 0u8,
+                Provider::Agy => 1u8,
+            };
+            let order = match account.provider {
+                Provider::Claude => account.label.parse().unwrap_or(u32::MAX),
+                Provider::Agy if account.label == "agy" => 0,
+                Provider::Agy => account
+                    .label
+                    .strip_prefix("agy-")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(u32::MAX),
+            };
+            (group, order, account.label.clone())
         });
         accounts
     }
@@ -227,6 +264,8 @@ struct Watch {
     file: Option<PathBuf>,
     /// The Claude Code that renews an old login: `claude`, a stand-in in the tests.
     claude: String,
+    /// The Antigravity CLI that answers login status and quota usage: `agy`, a stand-in in tests.
+    agy: String,
 }
 
 impl Watch {
@@ -238,6 +277,7 @@ impl Watch {
             oauth: None,
             file: None,
             claude: "claude".into(),
+            agy: "agy".into(),
         }
     }
 
@@ -253,6 +293,27 @@ impl Watch {
 
     /// Who is logged in, the plan and the last usage Claude Code saved, from the account's files.
     fn know(&mut self) -> Option<Value> {
+        if self.account.provider == Provider::Agy {
+            let was = self.account.read.then(|| self.account.email.clone());
+            self.account.read = true;
+            if self.account.org.is_none() {
+                self.account.org = Some("Antigravity".into());
+            }
+            if self.account.plan.is_none() {
+                self.account.plan = Some("Gemini".into());
+            }
+            if was.as_ref() != Some(&self.account.email)
+                && let Some(file) = &self.file
+            {
+                self.account.history = kept(file, &self.account, now());
+            }
+            self.account.usage = self
+                .live
+                .clone()
+                .or_else(|| self.account.history.last().cloned());
+            self.remember(now());
+            return None;
+        }
         let config = read_json(&self.account.global_config());
         let was = self.account.read.then(|| self.account.email.clone());
         self.account.read = true;
@@ -278,9 +339,39 @@ impl Watch {
         config
     }
 
-    /// How much of the limits went, live from the address Claude Code's `/usage` asks, with this
-    /// account's own login; and when to ask again, as vitals does.
+    /// How much of the limits went, live from the address Claude Code's `/usage` asks (or from
+    /// `agy usage --json`), with this account's own login; and when to ask again, as vitals does.
     fn ask(&mut self, now: u64, config: Option<&Value>) {
+        if self.account.provider == Provider::Agy {
+            if self.account.email.is_none()
+                && let Some(email) = crate::agy::ask_email(&self.agy, &self.account.dir)
+            {
+                self.account.email = Some(email);
+                if let Some(file) = &self.file {
+                    self.account.history = kept(file, &self.account, now);
+                }
+            }
+            let (live, wait) = crate::agy::ask_usage(&self.agy, &self.account.dir, now);
+            match live {
+                Ok(live) => {
+                    self.live = Some(live);
+                    self.account.refused = None;
+                }
+                Err(why) => {
+                    self.account.refused = Some(Refusal {
+                        why,
+                        again: now + wait,
+                    })
+                }
+            }
+            self.account.usage = self
+                .live
+                .clone()
+                .or_else(|| self.account.history.last().cloned());
+            self.remember(now);
+            self.ask_after = now + wait;
+            return;
+        }
         self.renew(now);
         let (live, wait) = self
             .oauth
@@ -577,7 +668,7 @@ mod tests {
 
     #[test]
     fn calls_each_account_by_its_number_and_reads_the_default_ones_settings_beside_it() {
-        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let home = crate::agy::home_dir().unwrap();
         let dirs = [".claude-10", ".claude-2", ".claude", "trabalho"].map(|dir| home.join(dir));
         let accounts = Account::of(&dirs);
         let labels: Vec<&str> = accounts
@@ -844,5 +935,64 @@ mod tests {
             Some("Team")
         );
         assert_eq!(plan(None, Some("default_raven")), None);
+    }
+
+    #[test]
+    fn orders_claude_accounts_before_agy_accounts_with_gemini_defaults() {
+        let sources = [
+            (
+                PathBuf::from("/home/ana/.gemini/antigravity-cli-2"),
+                Provider::Agy,
+            ),
+            (PathBuf::from("/home/ana/.claude-2"), Provider::Claude),
+            (
+                PathBuf::from("/home/ana/.gemini/antigravity-cli"),
+                Provider::Agy,
+            ),
+            (PathBuf::from("/home/ana/.claude"), Provider::Claude),
+        ];
+        let accounts = Account::of_sources(&sources);
+        let labels: Vec<(&str, Provider)> = accounts
+            .iter()
+            .map(|a| (a.label.as_str(), a.provider))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("1", Provider::Claude),
+                ("2", Provider::Claude),
+                ("agy", Provider::Agy),
+                ("agy-2", Provider::Agy),
+            ]
+        );
+        assert_eq!(accounts[2].org.as_deref(), Some("Antigravity"));
+        assert_eq!(accounts[2].plan.as_deref(), Some("Gemini"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_agy_account_email_and_usage_from_cli() {
+        let home = crate::saved::tests::scratch("fleet-agy");
+        let dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = home.join("agy");
+        let usage_json = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-27T19:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.4,"reset_time":"2026-12-21T00:00:00Z"}]}]}}}"#;
+        crate::saved::tests::executable(
+            &program,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  echo 'Signed in as ana@google.dev (Google OAuth).'\nelse\n  printf '%s\\n' '{usage_json}'\nfi\n"
+            ),
+        );
+        let account = Account::of_sources(&[(dir.clone(), Provider::Agy)]).remove(0);
+        let mut watch = Watch::new(account);
+        watch.agy = program.to_string_lossy().into();
+        watch.know();
+        watch.ask(1_790_000_000, None);
+        assert_eq!(watch.account.email.as_deref(), Some("ana@google.dev"));
+        assert!(watch.account.refused.is_none());
+        let usage = watch.account.usage.as_ref().unwrap();
+        assert!((usage.session.unwrap().used - 60.0).abs() < 0.01);
+        assert!((usage.week.unwrap().used - 20.0).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

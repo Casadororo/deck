@@ -18,6 +18,7 @@ use super::{
     fitted, icon, item_texts, label, links, pad, paragraph, paragraph_upto, plural, prompt, select,
     spans_width, tilde, truncate_line,
 };
+use crate::agy::Provider;
 use crate::fleet::{Account, HISTORY, Usage, Window};
 use crate::keys::Action;
 use crate::scan::{Activity, Agent};
@@ -31,9 +32,25 @@ const CARD_MIN: usize = 34;
 const CHART: usize = 12;
 /// The models a new session can run, as `claude --model` takes them.
 pub const MODELS: [&str; 3] = ["opus", "sonnet", "haiku"];
-/// The efforts a new session can run at, as `claude --effort` takes them; the first leaves it to
-/// Claude Code.
+/// The efforts a new session can run at, as `--effort` takes them; the first leaves it to the CLI.
 pub const EFFORTS: [&str; 6] = ["padrão", "low", "medium", "high", "xhigh", "max"];
+
+/// The models offered for a new session of `provider`.
+pub fn models_for(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Claude => &MODELS,
+        Provider::Agy => &crate::agy::MODELS,
+    }
+}
+
+/// Which provider the new-session box targets right now, given its chosen or auto account.
+pub fn draft_provider(draft: &Draft, accounts: &[Account], auto: Option<usize>) -> Provider {
+    draft
+        .account
+        .or(auto)
+        .and_then(|at| accounts.get(at))
+        .map_or(Provider::Claude, |account| account.provider)
+}
 /// The points of a limit a session already at work counts as used, for the readings to catch up.
 const WORKING_SHARE: f64 = 5.0;
 /// The points of the week a whole five hours spends: 13 to 16 in each account's readings of a
@@ -207,10 +224,19 @@ pub fn items(
                 }))
                 .collect()
         }
-        3 => MODELS
-            .iter()
-            .map(|model| item((*model).into(), String::new()))
-            .collect(),
+        3 => {
+            let provider = draft_provider(draft, accounts, auto);
+            models_for(provider)
+                .iter()
+                .map(|model| {
+                    let detail = match provider {
+                        Provider::Claude => String::new(),
+                        Provider::Agy => crate::agy::model_detail(model).into(),
+                    };
+                    item((*model).into(), detail)
+                })
+                .collect()
+        }
         _ => EFFORTS
             .iter()
             .map(|effort| item((*effort).into(), String::new()))
@@ -494,10 +520,15 @@ pub fn repository(cwd: &Path) -> (String, String) {
     let text = cwd.to_string_lossy();
     let folder = text
         .split_once("/.claude/worktrees/")
+        .or_else(|| text.split_once("\\.claude\\worktrees\\"))
         .map_or(text.as_ref(), |(repository, _)| repository)
-        .trim_end_matches('/')
+        .trim_end_matches(['/', '\\'])
         .to_string();
-    let name = folder.rsplit('/').next().unwrap_or_default().to_string();
+    let name = folder
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
     (name, folder)
 }
 
@@ -505,9 +536,10 @@ pub fn repository(cwd: &Path) -> (String, String) {
 fn worktree(cwd: &Path) -> String {
     let text = cwd.to_string_lossy();
     text.split_once("/.claude/worktrees/")
+        .or_else(|| text.split_once("\\.claude\\worktrees\\"))
         .map(|(_, rest)| {
-            rest.trim_end_matches('/')
-                .rsplit('/')
+            rest.trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or_default()
                 .to_string()
@@ -1014,14 +1046,28 @@ pub fn fits(account: &Account) -> Option<bool> {
     Some(five < 80.0 && week < 90.0)
 }
 
-/// `opus`, `opus 1M`, `opus 5.5`: the model as people say it, from `opus[1m]` or
-/// `claude-opus-5-5`; a date at the end of a model's id goes.
+/// `opus`, `opus 1M`, `opus 5.5`, `neon 4`, `carbon 4`, `orchestrator`: the model as people say
+/// it, from `opus[1m]`, `claude-opus-5-5`, or `gemini-4-neon-xhigh`; a date at the end goes.
 fn model(session: &Agent) -> String {
     let Some(model) = &session.model else {
         return String::new();
     };
+    if let Some(rest) = model.strip_prefix("gemini-") {
+        let (base, _) = crate::agy::split_model_effort(rest);
+        let parts: Vec<&str> = base.split('-').collect();
+        return match parts.as_slice() {
+            ["pro", "orchestrator"] => "orchestrator".into(),
+            ["pro", "orchestrator", planner] => format!("orchestrator {planner}"),
+            [ver, name] if ver.chars().all(|c| c.is_ascii_digit() || c == '.') => {
+                format!("{name} {ver}")
+            }
+            ["helium"] => "helium".into(),
+            _ => format!("gemini {}", parts.join(" ")),
+        };
+    }
     let wide = model.ends_with("[1m]");
     let id = model.trim_start_matches("claude-").trim_end_matches("[1m]");
+    let (id, _) = crate::agy::split_model_effort(id);
     let mut parts = id.split('-');
     let name = parts.next().unwrap_or_default().to_string();
     let version: Vec<&str> = parts.filter(|part| part.len() <= 2).collect();
@@ -1366,7 +1412,10 @@ fn card(
 ) -> Vec<Line<'static>> {
     let tint = Style::new().fg(tint(view.accounts, &account.dir, p));
     let inner = width.saturating_sub(4);
-    let title = format!(" conta {} ", account.label);
+    let title = match account.provider {
+        Provider::Claude => format!(" conta {} ", account.label),
+        Provider::Agy => format!(" {} ", account.label),
+    };
     let top = vec![
         Span::styled("╭", tint),
         Span::styled(title.clone(), tint.bold()),
@@ -1620,13 +1669,13 @@ pub(super) fn body(view: &View, spin: &str, width: usize, one: bool) -> Body {
     if view.accounts.is_empty() {
         let mut head = vec![Line::from("")];
         head.extend(paragraph(
-            "Nenhuma conta do Claude Code nesta máquina.",
+            "Nenhuma conta do Claude Code nem do agy nesta máquina.",
             " ",
             width,
             Style::new(),
         ));
         head.extend(paragraph(
-            "O deck lê ~/.claude e cada ~/.claude-* com sessões, ou as pastas do --claude-dir.",
+            "O deck lê ~/.claude, ~/.claude-*, ~/.gemini/antigravity-cli, ou --claude-dir e --agy-dir.",
             " ",
             width,
             p.muted(),
@@ -1748,7 +1797,7 @@ pub(super) fn body(view: &View, spin: &str, width: usize, one: bool) -> Body {
         let said = if filtering(view.agents) {
             "Nenhuma sessão passa pelos filtros."
         } else {
-            "Nenhuma sessão aberta. ⏎ numa conta abre o claude agents dela, para começar uma."
+            "Nenhuma sessão aberta. ⏎ numa conta abre o claude agents ou agy agentview dela, para começar uma."
         };
         items.push(ListItem::new(Text::from(paragraph(
             said,
@@ -1978,6 +2027,9 @@ fn under(view: &View, draft: &Draft, width: usize) -> Line<'static> {
     } else {
         p.muted()
     };
+    let provider = draft_provider(draft, view.accounts, auto);
+    let models = models_for(provider);
+    let model_name = models.get(draft.model).copied().unwrap_or(models[0]);
     let line = |whole: bool| {
         let mut spans = vec![Span::styled("  pasta ", p.muted())];
         spans.extend(choice(Draft::FOLDER, folder.clone()));
@@ -1985,7 +2037,7 @@ fn under(view: &View, draft: &Draft, width: usize) -> Line<'static> {
         spans.extend(choice(2, who_runs(whole)));
         spans.push(Span::styled(fit.clone(), fit_style));
         spans.push(Span::styled("   modelo ", p.muted()));
-        spans.extend(choice(3, MODELS[draft.model].to_string()));
+        spans.extend(choice(3, model_name.to_string()));
         spans.push(Span::styled("   esforço ", p.muted()));
         spans.extend(choice(4, EFFORTS[draft.effort].to_string()));
         spans
@@ -2125,9 +2177,14 @@ pub(super) fn draw_notice(frame: &mut Frame, view: &View, footer: u16) {
             question,
             ..
         } => {
+            let acct = if account == "agy" || account.starts_with("agy-") {
+                format!(" · {account}")
+            } else {
+                format!(" · conta {account}")
+            };
             let mut lines = vec![Line::from(vec![
                 Span::raw(name.clone()).bold(),
-                Span::styled(format!(" · conta {account}"), p.muted()),
+                Span::styled(acct, p.muted()),
             ])];
             lines.extend(paragraph_upto(
                 question,
@@ -2333,17 +2390,24 @@ pub(super) fn details(view: &View, spin: &str, width: usize) -> Option<Details> 
         let mut counts = Line::from(counts);
         super::truncate_line(&mut counts, width);
         lines.push(counts);
-        lines.extend(paragraph(
-            "⏎ abre aqui o claude agents desta conta, para começar uma sessão nela ou parar uma.",
-            "",
-            width,
-            Style::new().fg(p.accent),
-        ));
-        return Some(Details {
-            title: format!(
+        let open_hint = match account.provider {
+            Provider::Claude => {
+                "⏎ abre aqui o claude agents desta conta, para começar uma sessão nela ou parar uma."
+            }
+            Provider::Agy => {
+                "⏎ abre aqui o agy agentview desta conta, para acompanhar ou abrir qualquer conversa."
+            }
+        };
+        lines.extend(paragraph(open_hint, "", width, Style::new().fg(p.accent)));
+        let title = match account.provider {
+            Provider::Claude => format!(
                 " conta {} ",
                 fit_left(&account.label, width.saturating_sub(8))
             ),
+            Provider::Agy => format!(" {} ", fit_left(&account.label, width.saturating_sub(2))),
+        };
+        return Some(Details {
+            title,
             place: Some(Line::styled(
                 tilde(&account.dir.display().to_string()),
                 p.muted(),
@@ -2352,6 +2416,10 @@ pub(super) fn details(view: &View, spin: &str, width: usize) -> Option<Details> 
         });
     };
     let state = state(session);
+    let acct_tag = match account.provider {
+        Provider::Claude => format!(" · conta {}", account.label),
+        Provider::Agy => format!(" · {}", account.label),
+    };
     let head: Vec<Piece> = vec![
         (
             KEEP,
@@ -2363,7 +2431,7 @@ pub(super) fn details(view: &View, spin: &str, width: usize) -> Option<Details> 
         (
             3,
             vec![Span::styled(
-                format!(" · conta {}", account.label),
+                acct_tag,
                 Style::new().fg(tint(view.accounts, &account.dir, p)),
             )],
         ),
@@ -2419,24 +2487,38 @@ pub(super) fn details(view: &View, spin: &str, width: usize) -> Option<Details> 
 pub(super) fn pane(view: &View) -> Option<String> {
     let (account, session) = find(view.accounts, &view.snap.sessions, view.picked?)?;
     match session {
-        None => Some(format!(
-            "⏎ abre aqui o claude agents de {}: a lista de sessões da conta {}, para começar uma ou \
-             parar uma.",
-            who(account),
-            account.label
-        )),
+        None => Some(match account.provider {
+            Provider::Claude => format!(
+                "⏎ abre aqui o claude agents de {}: a lista de sessões da conta {}, para começar uma ou \
+                 parar uma.",
+                who(account),
+                account.label
+            ),
+            Provider::Agy => format!(
+                "⏎ abre aqui o agy agentview de {}: todas as conversas do agy, o que espera você.",
+                who(account)
+            ),
+        }),
         Some(session) if session.activity == Activity::Gone && session.background => {
             // The key that takes it out in this tab, or else the way to it in Ctrl+P.
             let keys = view.keys;
+            let where_ = match account.provider {
+                Provider::Claude => "a tira do claude agents",
+                Provider::Agy => "a arquiva no agy",
+            };
             let out = match keys.label(Action::Stop, super::Tab::Fleet) {
-                Some(key) => format!("; {key} duas vezes a tira do claude agents"),
+                Some(key) => format!("; {key} duas vezes {where_}"),
                 None => keys
                     .label(Action::Commands, super::Tab::Fleet)
                     .map_or_else(String::new, |key| format!("; no {key}, Matar")),
             };
+            let in_acct = match account.provider {
+                Provider::Claude => format!("na conta {}", account.label),
+                Provider::Agy => format!("no {}", account.label),
+            };
             Some(format!(
-                "{} está parada, sem processo. ⏎ a traz de volta aqui, na conta {}{out}.",
-                session.name, account.label
+                "{} está parada, sem processo. ⏎ a traz de volta aqui, {in_acct}{out}.",
+                session.name
             ))
         }
         Some(_) => None,
@@ -2469,6 +2551,40 @@ mod tests {
         assert_eq!(said("opus[1m]"), "opus 1M");
         assert_eq!(said("claude-opus-5-5"), "opus 5.5");
         assert_eq!(said("claude-sonnet-4-5-20250929"), "sonnet 4.5");
+        assert_eq!(said("gemini-4-neon"), "neon 4");
+        assert_eq!(said("gemini-4-neon-xhigh"), "neon 4");
+        assert_eq!(said("gemini-4-carbon-high"), "carbon 4");
+        assert_eq!(said("gemini-4-hydrogen-medium"), "hydrogen 4");
+        assert_eq!(said("gemini-helium-low"), "helium");
+        assert_eq!(said("gemini-pro-orchestrator-neon"), "orchestrator neon");
+        assert_eq!(said("gemini-pro-orchestrator"), "orchestrator");
+    }
+
+    #[test]
+    fn extracts_repository_and_worktree_for_unix_and_windows_paths() {
+        assert_eq!(
+            repository(Path::new("/home/ana/code/deck")),
+            ("deck".into(), "/home/ana/code/deck".into())
+        );
+        assert_eq!(
+            repository(Path::new("C:\\Users\\Rodrigo\\Documents\\Github\\deck")),
+            (
+                "deck".into(),
+                "C:\\Users\\Rodrigo\\Documents\\Github\\deck".into()
+            )
+        );
+        assert_eq!(
+            repository(Path::new(
+                "C:\\Users\\Rodrigo\\code\\billing\\.claude\\worktrees\\fix-1"
+            )),
+            ("billing".into(), "C:\\Users\\Rodrigo\\code\\billing".into())
+        );
+        assert_eq!(
+            worktree(Path::new(
+                "C:\\Users\\Rodrigo\\code\\billing\\.claude\\worktrees\\fix-1"
+            )),
+            "fix-1"
+        );
     }
 
     #[test]
