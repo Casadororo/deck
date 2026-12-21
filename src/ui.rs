@@ -297,9 +297,10 @@ pub struct View<'a> {
     pub keys: &'a Keys,
 }
 
-/// A terminal open in deck: the screen of an agent's `claude attach`, of vitals, or of a tab of
-/// yours.
+/// A terminal open in deck: the screen of an agent's `claude attach` or `agy --conversation`, of
+/// vitals, or of a tab of yours.
 pub struct AgentPane<'a> {
+    pub provider: crate::agy::Provider,
     pub screen: &'a vt100::Screen,
     pub name: &'a str,
     /// The keys go to the agent.
@@ -667,13 +668,30 @@ fn draw_split(frame: &mut Frame, view: &View) -> Drawn {
     let room = match &view.agent {
         Some(agent) => draw_agent(frame, agent_area, agent, p),
         None => {
-            let session = view
+            let found = view
                 .picked
-                .and_then(|pick| fleet::find(view.accounts, &snap.sessions, pick))
-                .and_then(|(_, session)| session);
+                .and_then(|pick| fleet::find(view.accounts, &snap.sessions, pick));
+            let provider = found.map_or(crate::agy::Provider::Claude, |(acct, _)| acct.provider);
+            let session = found.and_then(|(_, session)| session);
             match fleet::pane(view) {
-                Some(said) => draw_no_agent(frame, agent_area, Err(&said), view.keys, view.tab, p),
-                None => draw_no_agent(frame, agent_area, Ok(session), view.keys, view.tab, p),
+                Some(said) => draw_no_agent(
+                    frame,
+                    agent_area,
+                    provider,
+                    Err(&said),
+                    view.keys,
+                    view.tab,
+                    p,
+                ),
+                None => draw_no_agent(
+                    frame,
+                    agent_area,
+                    provider,
+                    Ok(session),
+                    view.keys,
+                    view.tab,
+                    p,
+                ),
             }
         }
     };
@@ -906,7 +924,7 @@ fn draw_agent(frame: &mut Frame, area: Rect, agent: &AgentPane, p: &Palette) -> 
         .border_type(BorderType::Rounded)
         .border_style(border)
         .title(Line::from(vec![
-            Span::styled(" Claude Code ", p.muted()),
+            Span::styled(format!(" {} ", agent.provider.name()), p.muted()),
             Span::styled(format!("{} ", agent.name), Style::new().fg(p.title).bold()),
         ]))
         .title_bottom(Line::styled(hint, border).right_aligned());
@@ -931,12 +949,13 @@ fn draw_agent(frame: &mut Frame, area: Rect, agent: &AgentPane, p: &Palette) -> 
 fn draw_no_agent(
     frame: &mut Frame,
     area: Rect,
+    provider: crate::agy::Provider,
     agent: Result<Option<&Agent>, &str>,
     keys: &Keys,
     tab: Tab,
     p: &Palette,
 ) -> Rect {
-    let block = panel(" Claude Code ".into(), p);
+    let block = panel(format!(" {} ", provider.name()), p);
     let inner = block.inner(area);
     let width = usize::from(inner.width).saturating_sub(4);
     let agent = match agent {
@@ -958,10 +977,14 @@ fn draw_no_agent(
         Some(agent) if agent.activity == Activity::Gone => {
             let mut said = vec![(format!("{} encerrou.", agent.name), p.muted())];
             if let Some(key) = keys.label(Action::Stop, tab) {
+                let what = match agent.provider {
+                    crate::agy::Provider::Claude => {
+                        "tirá-lo do claude agents, junto com o worktree dele."
+                    }
+                    crate::agy::Provider::Agy => "arquivar a conversa no agy.",
+                };
                 said.push((
-                    format!(
-                        "{key} duas vezes: tirá-lo do claude agents, junto com o worktree dele."
-                    ),
+                    format!("{key} duas vezes: {what}"),
                     Style::new().fg(p.accent),
                 ));
             }
@@ -969,7 +992,7 @@ fn draw_no_agent(
         }
         Some(agent) => vec![
             (
-                format!("⏎ abre aqui o Claude Code de {}", agent.name),
+                format!("⏎ abre aqui o {} de {}", agent.provider.name(), agent.name),
                 Style::new().fg(p.accent),
             ),
             (
@@ -996,8 +1019,8 @@ fn draw_no_agent(
 fn about(tab: Tab) -> &'static str {
     match tab {
         Tab::Fleet => {
-            "As contas do Claude Code e todas as sessões delas, e o aviso de quem passa a esperar \
-             você. Ligada, lê as sessões a cada 2 s e, com a aba aberta, o uso das contas."
+            "As contas do Claude Code e do agy e todas as sessões delas, e o aviso de quem passa \
+             a esperar você. Ligada, lê as sessões a cada 2 s e, com a aba aberta, o uso das contas."
         }
         Tab::Vitals => "O monitor de CPU, memória, swap, discos e limites de IA, o vitals do PATH.",
         Tab::Ttyd => {
@@ -1794,6 +1817,9 @@ struct Item {
     /// How far in its line starts: inside its section.
     indent: usize,
     icon: Span<'static>,
+    /// Optional inline prefix right before the name (e.g. `agy ` when Claude and `agy` share a
+    /// list), so it never reserves a dedicated blank column on sessions that do not need it.
+    prefix: Option<Span<'static>>,
     name: Span<'static>,
     /// What it asks you or does.
     what: Option<Span<'static>>,
@@ -1931,11 +1957,12 @@ fn widths(items: &[Item], cells: &[Cell], width: usize) -> Widths {
         .iter()
         .map(|item| {
             // A name being written takes the room it needs, and one more for the cursor.
+            let prefix = item.prefix.as_ref().map_or(0, Span::width);
             let name = match &item.editing {
                 Some((Cell::Name, field)) => field.text.width() + 1,
                 _ => item.name.width(),
             };
-            name + item.indent
+            prefix + name + item.indent
         })
         .max()
         .unwrap_or(0);
@@ -2023,6 +2050,9 @@ fn stacked(item: &Item, width: usize, p: &Palette) -> Text<'static> {
         item.icon.clone(),
         Span::raw(" "),
     ];
+    if let Some(prefix) = &item.prefix {
+        lead.push(prefix.clone());
+    }
     if let Some((cell, field)) = &item.editing {
         let mut lines = vec![];
         let room = width.saturating_sub(spans_width(&lead));
@@ -2098,13 +2128,20 @@ fn one_line(item: &Item, cells: &[Cell], w: &Widths, width: usize, p: &Palette) 
         for (at, cell) in shown.iter().enumerate() {
             let next = shown.get(at + 1);
             match cell {
-                // Its level's indent comes out of its name.
-                Cell::Name => spans.extend(item.cell(
-                    Cell::Name,
-                    vec![item.name.clone()],
-                    w.name.saturating_sub(item.indent),
-                    p,
-                )),
+                // Its level's indent and any inline prefix come out of its name room.
+                Cell::Name => {
+                    let room = w.name.saturating_sub(item.indent);
+                    let pw = item.prefix.as_ref().map_or(0, Span::width);
+                    if let Some(prefix) = &item.prefix {
+                        spans.push(prefix.clone());
+                    }
+                    spans.extend(item.cell(
+                        Cell::Name,
+                        vec![item.name.clone()],
+                        room.saturating_sub(pw),
+                        p,
+                    ));
+                }
                 Cell::What => spans.extend(item.cell(
                     Cell::What,
                     item.what.clone().into_iter().collect(),
@@ -2164,6 +2201,9 @@ fn two_lines(item: &Item, width: usize, p: &Palette) -> Text<'static> {
         item.icon.clone(),
         Span::raw(" "),
     ];
+    if let Some(prefix) = &item.prefix {
+        first.push(prefix.clone());
+    }
     let room = width.saturating_sub(spans_width(&first) + age.width());
     first.extend(item.cell(Cell::Name, vec![item.name.clone()], room, p));
     first.push(Span::styled(age, p.muted()));
@@ -2607,7 +2647,10 @@ fn draw_killed(frame: &mut Frame, view: &View, killed: &Killed) -> Vec<(Rect, Sp
         ));
         let account = (view.accounts.iter().find(|account| account.dir == dead.dir)).map_or_else(
             || tilde(&dead.dir.to_string_lossy()),
-            |account| format!("conta {}", account.label),
+            |account| match account.provider {
+                crate::agy::Provider::Claude => format!("conta {}", account.label),
+                crate::agy::Provider::Agy => account.label.clone(),
+            },
         );
         spans.extend(cell(&ago(view.snap.now, dead.at), 9, p.muted()));
         spans.extend(cell(&fleet::repository(&dead.cwd).0, 18, Style::new()));
@@ -2711,7 +2754,7 @@ fn footer(view: &View, width: usize, most: u16, p: &Palette, split: bool) -> Vec
     // Every other key goes to the agent, or to the tab's terminal: only the way back is deck's.
     let term = view.tab.terminal();
     let pane = if term { &view.term } else { &view.agent };
-    if pane.as_ref().is_some_and(|pane| pane.focused) {
+    if let Some(focused_pane) = pane.as_ref().filter(|pane| pane.focused) {
         let goes = match view.tab {
             Tab::Vitals => {
                 " · as teclas vão para o vitals, que segue medindo quando você sai".into()
@@ -2719,8 +2762,10 @@ fn footer(view: &View, width: usize, most: u16, p: &Palette, split: bool) -> Vec
             Tab::Term { name, .. } => {
                 format!(" · as teclas vão para o {name}, que segue rodando quando você sai")
             }
-            _ => " · as teclas vão para o Claude Code, e a sessão segue rodando quando você sai"
-                .into(),
+            _ => format!(
+                " · as teclas vão para o {}, e a sessão segue rodando quando você sai",
+                focused_pane.provider.name()
+            ),
         };
         let mut back = vec![Span::raw(" ")];
         back.extend(key_piece("Ctrl+Z", "volta ao deck", p));
@@ -2816,7 +2861,10 @@ fn footer(view: &View, width: usize, most: u16, p: &Palette, split: bool) -> Vec
         let (open, brief) = match (session, line) {
             (_, Some(true)) => ("abrir", "abrir"),
             (_, Some(false)) => ("recolher", "recolher"),
-            (Some((_, None)), _) => ("claude agents da conta", "agents"),
+            (Some((acct, None)), _) => match acct.provider {
+                crate::agy::Provider::Claude => ("claude agents da conta", "agents"),
+                crate::agy::Provider::Agy => ("agy agentview", "agentview"),
+            },
             _ => ("abrir aqui", "abrir"),
         };
         let order = match (bound(Action::MoveUp), bound(Action::MoveDown)) {
@@ -3242,13 +3290,29 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     if n == 1 { one } else { many }
 }
 
-/// A path under $HOME, written from `~`.
+/// A path under $HOME (or %USERPROFILE% on Windows), written from `~`.
 pub fn tilde(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
-            format!("~{}", &path[home.len()..])
+    let clean = path.strip_prefix(r"\\?\").unwrap_or(path);
+    match crate::agy::home_dir() {
+        Some(home) => {
+            let home = home.to_string_lossy();
+            let home = home.strip_prefix(r"\\?\").unwrap_or(&home);
+            if home.is_empty() {
+                return clean.to_string();
+            }
+            if let Some(rest) = clean.strip_prefix(home) {
+                format!("~{rest}")
+            } else if cfg!(windows)
+                && clean.len() >= home.len()
+                && clean.is_char_boundary(home.len())
+                && clean[..home.len()].eq_ignore_ascii_case(home)
+            {
+                format!("~{}", &clean[home.len()..])
+            } else {
+                clean.to_string()
+            }
         }
-        _ => path.to_string(),
+        None => clean.to_string(),
     }
 }
 
@@ -3580,6 +3644,7 @@ pub(crate) mod tests {
             })
         };
         let account = |label: &str, email: &str, org: &str, plan: &str, (five, week)| Account {
+            provider: crate::agy::Provider::Claude,
             label: label.into(),
             dir: dir(label),
             default: label == "1",
@@ -4471,6 +4536,100 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shows_claude_and_agy_accounts_and_sessions_side_by_side() {
+        let (mut accounts, mut snap) = fleet();
+        let agy_dir = PathBuf::from("/home/ana/.gemini/antigravity-cli");
+        let mut agy = accounts[0].clone();
+        agy.provider = crate::agy::Provider::Agy;
+        agy.label = "agy".into();
+        agy.dir = agy_dir.clone();
+        agy.email = Some("ana@google.dev".into());
+        agy.org = Some("Antigravity".into());
+        agy.plan = Some("Gemini".into());
+        accounts = vec![accounts[0].clone(), accounts[1].clone(), agy];
+        snap.sessions
+            .retain(|s| s.claude_dir != std::path::Path::new("/home/ana/.claude-3"));
+
+        let mut gemini = Agent::made_up("99887766", "Integração Gemini", Activity::Working);
+        gemini.provider = crate::agy::Provider::Agy;
+        gemini.claude_dir = agy_dir.clone();
+        gemini.cwd = PathBuf::from("/home/ana/code/deck");
+        gemini.model = Some("gemini-4-neon".into());
+        gemini.effort = Some("xhigh".into());
+        gemini.tokens = Some(42_000);
+        gemini.detail = Some("rodando cargo test".into());
+        gemini.updated = NOW - 60;
+        gemini.started = NOW - 600;
+        gemini.prs = vec!["https://github.com/acme/deck/pull/8".into()];
+        snap.prs
+            .insert("https://github.com/acme/deck/pull/8".into(), "OPEN".into());
+        snap.sessions.push(gemini);
+
+        let text = screen(&fleet_view(&snap, &accounts, None), (140, 36));
+        for expected in [
+            "╭ agy ─",
+            "ana@google.dev",
+            "Antigravity · Gemini",
+            "Integração Gemini",
+            "neon 4",
+            "xhigh",
+            "PR #8",
+        ] {
+            assert!(text.contains(expected), "{expected:?} missing in\n{text}");
+        }
+
+        // When Claude and agy coexist on the same PC, sessions unify by repository with an inline
+        // `agy ` prefix and no extra column gap on Claude lines.
+        let one_claude_and_agy = vec![accounts[0].clone(), accounts[2].clone()];
+        let mixed_snap = Snapshot {
+            sessions: snap
+                .sessions
+                .iter()
+                .filter(|s| s.claude_dir == accounts[0].dir || s.claude_dir == accounts[2].dir)
+                .cloned()
+                .collect(),
+            prs: snap.prs.clone(),
+            now: snap.now,
+        };
+        let unified = fleet::Agents {
+            together: true,
+            ..fleet::Agents::default()
+        };
+        let mixed_text = screen(
+            &agents_view(&mixed_snap, &one_claude_and_agy, &unified, None),
+            (140, 36),
+        );
+        // Claude sessions sit flush against their icon (no wasted account column gap).
+        assert!(
+            mixed_text.contains("◆ boleto vencido"),
+            "Claude session should not be indented by an account column:\n{mixed_text}"
+        );
+        // agy sessions carry an inline `agy ` prefix right before their name.
+        assert!(
+            mixed_text.contains("⠋ agy Integração Gemini"),
+            "agy session should carry inline `agy ` prefix:\n{mixed_text}"
+        );
+
+        // Split view on the agy account and session shows agy / agy agentview wording.
+        let agy_acct_pick = fleet::Pick::Account(agy_dir.clone());
+        let mut split = fleet_view(&snap, &accounts, Some(&agy_acct_pick));
+        split.claude = true;
+        let shown = screen(&split, (150, 34));
+        assert!(
+            shown.contains("abre aqui o agy agentview de ana@google.dev"),
+            "{shown}"
+        );
+        let agy_sess_pick = fleet::Pick::Session(agy_dir, "99887766".into());
+        let mut split_session = fleet_view(&snap, &accounts, Some(&agy_sess_pick));
+        split_session.claude = true;
+        let shown = screen(&split_session, (150, 34));
+        assert!(
+            shown.contains("abre aqui o agy de Integração Gemini"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn fits_text_to_columns() {
         assert_eq!(fit("abc", 5), "abc  ");
         assert_eq!(fit("abcdef", 4), "abc…");
@@ -4837,6 +4996,7 @@ pub(crate) mod tests {
         // The agents Ctrl+X killed, X: the one chosen comes back with Enter or its button.
         let dead = |n: usize, name: &str, cwd: &str, model: &str, effort: &str, minutes: u64| {
             crate::saved::Dead {
+                provider: crate::agy::Provider::Claude,
                 at: NOW - minutes * 60,
                 name: name.into(),
                 session: format!("{n}a2b3c4d-0000"),
@@ -5167,6 +5327,95 @@ pub(crate) mod tests {
             empty.palette = tokyo;
             picture(name, &empty, size, dir.as_deref());
         }
+
+        // Claude Code + Antigravity (agy / Gemini) accounts side by side, plus the new-session box
+        // switched to agy showing its Gemini model selector.
+        let (mut mixed_accounts, mut mixed_snap) = fleet();
+        let agy_dir = PathBuf::from("/home/ana/.gemini/antigravity-cli");
+        let mut agy = mixed_accounts[0].clone();
+        agy.provider = crate::agy::Provider::Agy;
+        agy.label = "agy".into();
+        agy.dir = agy_dir.clone();
+        agy.email = Some("ana@google.dev".into());
+        agy.org = Some("Antigravity".into());
+        agy.plan = Some("Gemini".into());
+        agy.usage = Some(crate::fleet::Usage {
+            session: Some(crate::fleet::Window {
+                used: 32.0,
+                resets_at: Some(NOW + 3 * 3600 + 2100),
+            }),
+            week: Some(crate::fleet::Window {
+                used: 17.0,
+                resets_at: Some(NOW + 6 * 86_400 + 22 * 3600),
+            }),
+            as_of: NOW - 20,
+        });
+        mixed_accounts = vec![mixed_accounts[0].clone(), agy];
+        mixed_snap
+            .sessions
+            .retain(|s| s.claude_dir == mixed_accounts[0].dir);
+        let mut agy_work = Agent::made_up("3ab36954", "Integração agy / Gemini", Activity::Working);
+        agy_work.provider = crate::agy::Provider::Agy;
+        agy_work.claude_dir = agy_dir.clone();
+        agy_work.cwd = PathBuf::from("/home/ana/code/billing");
+        agy_work.model = Some("gemini-4-neon".into());
+        agy_work.effort = Some("xhigh".into());
+        agy_work.tokens = Some(48_000);
+        agy_work.subagents = 14_000;
+        agy_work.detail = Some("rodando cargo test e validando PRs".into());
+        agy_work.updated = NOW - 30;
+        agy_work.started = NOW - 900;
+        agy_work.prs = vec!["https://github.com/acme/deck/pull/8".into()];
+        let mut agy_wait = Agent::made_up("5a7c1354", "Revisão da API", Activity::Waiting);
+        agy_wait.provider = crate::agy::Provider::Agy;
+        agy_wait.claude_dir = agy_dir.clone();
+        agy_wait.cwd = PathBuf::from("/home/ana/code/portal");
+        agy_wait.model = Some("gemini-4-carbon".into());
+        agy_wait.effort = Some("high".into());
+        agy_wait.tokens = Some(29_000);
+        agy_wait.needs = Some("Posso abrir o PR com os testes novos?".into());
+        agy_wait.updated = NOW - 180;
+        agy_wait.started = NOW - 1800;
+        mixed_snap.prs.insert(
+            "https://github.com/acme/deck/pull/8".into(),
+            "APPROVED".into(),
+        );
+        mixed_snap.sessions.push(agy_work);
+        mixed_snap.sessions.push(agy_wait);
+
+        let agy_pick = fleet::Pick::Session(agy_dir, "3ab36954".into());
+        let mixed_agents = fleet::Agents {
+            together: true,
+            ..fleet::Agents::default()
+        };
+        let mut shown = agents_view(&mixed_snap, &mixed_accounts, &mixed_agents, Some(&agy_pick));
+        (shown.palette, shown.keys) = (tokyo, own());
+        picture("agents-agy-140x36", &shown, (140, 36), dir.as_deref());
+
+        let agy_draft = fleet::Draft {
+            prompt: crate::field::Field::new("Adicionar suporte a filtros de workspace no agy"),
+            folders: [
+                "/home/ana/code/billing",
+                "/home/ana/code/portal",
+                "/home/ana/code/deck",
+            ]
+            .map(PathBuf::from)
+            .to_vec(),
+            account: Some(1),
+            model: 0,
+            effort: 4,
+            field: 3,
+            open: Some(select::Open::new(0)),
+            ..fleet::Draft::default()
+        };
+        let agy_agents = fleet::Agents {
+            together: true,
+            draft: Some(agy_draft),
+            ..fleet::Agents::default()
+        };
+        let mut shown = agents_view(&mixed_snap, &mixed_accounts, &agy_agents, Some(&agy_pick));
+        (shown.palette, shown.keys) = (tokyo, own());
+        picture("new-session-agy-140x36", &shown, (140, 36), dir.as_deref());
     }
 
     /// The split of a wide screen, the agent's Claude Code open in deck, the vitals tab, the offer
@@ -5205,6 +5454,7 @@ pub(crate) mod tests {
                 parser.process(&std::fs::read(file).unwrap_or_default());
             }
             shown.agent = Some(AgentPane {
+                provider: crate::agy::Provider::Claude,
                 screen: parser.screen(),
                 name: "boleto vencido",
                 focused,
@@ -5236,6 +5486,7 @@ pub(crate) mod tests {
             parser.process(&std::fs::read(file).unwrap_or_default());
         }
         shown.term = Some(AgentPane {
+            provider: crate::agy::Provider::Claude,
             screen: parser.screen(),
             name: "vitals",
             focused: false,
@@ -5266,6 +5517,7 @@ pub(crate) mod tests {
                 .as_bytes(),
         );
         shown.term = Some(AgentPane {
+            provider: crate::agy::Provider::Claude,
             screen: parser.screen(),
             name: "pods",
             focused: false,

@@ -2,9 +2,10 @@
 
 **[casadororo.github.io/deck](https://casadororo.github.io/deck/)**
 
-Every Claude Code session of every account on your machine, in one terminal panel. See at a glance
-who is working, who stopped waiting for you and how much of each account's limits is left, and
-jump into any session's Claude Code without leaving the terminal.
+Every Claude Code and Antigravity (`agy` / Gemini) session of every account on your machine, in one
+terminal panel. See at a glance who is working, who stopped waiting for you and how much of each
+account's limits is left, and jump into any session (`claude attach` or `agy --conversation`)
+without leaving the terminal.
 
 ![deck in a 140 x 36 terminal: on top, one card per Claude Code account with its 5-hour and weekly usage; below, the filters and every session grouped by account and repository, each with what it asks or does, its model, effort, tokens and pull requests](docs/agents.png)
 
@@ -32,18 +33,25 @@ deck is made of tabs; each tab's number opens it.
 
 ### 1 · Agents
 
-All background sessions of every Claude Code config dir on the machine (`~/.claude`,
-`~/.claude-2`, …, or `$CLAUDE_CONFIG_DIR`). From here you can:
+All background sessions of every Claude Code config dir (`~/.claude`, `~/.claude-2`, …, or
+`$CLAUDE_CONFIG_DIR`) and every Antigravity (`agy` / Gemini) data dir (`~/.gemini/antigravity-cli`,
+`~/.gemini/antigravity-cli-*`, or `$ANTIGRAVITY_APP_DATA_DIR`) on the machine. From here you can:
 
-- start a new session in the account with the most room, choosing the folder, model and effort;
-- open a session's Claude Code inside deck (its `claude attach`) with `Enter`, and come back with
+- start a new session in the account with the most room, choosing the folder, model (Claude or
+  Gemini) and effort;
+- open a session inside deck (`claude attach` or `agy --conversation <id>`) with `Enter`, or the
+  account overview (`claude agents` / `agy agentview`) on an account header, and come back with
   `Ctrl+Z`; on a wide terminal, `c` keeps it beside the list, following the selection;
-- rename a session, resume one that stopped at its limit, kill one with `Ctrl+X` twice and bring it
-  back with `X`;
+- rename a session, resume one that stopped at its limit, kill/archive one with `Ctrl+X` twice and
+  bring it back with `X`;
 - open the pull requests a session worked on (`p`), or list them with their CI and review state
   from GitHub (`P`);
-- filter to the sessions waiting for you, by account or by period, and organize them in your own
-  groups and sections.
+- filter to the sessions waiting for you, by account (including `agy`) or by period, and organize
+  them in your own groups and sections.
+
+![Claude Code and Antigravity (agy / Gemini) accounts side by side in a 140 x 36 terminal, each with its 5-hour and weekly quota, sessions, Gemini models (neon 4, carbon 4), tokens and pull requests](docs/agents-agy.png)
+
+![Starting a new agy / Gemini session: choosing an agy account switches the model picker to Gemini models (gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, gemini-helium, orchestrators)](docs/new-session-agy.png)
 
 ![The Claude Code of the session chosen, beside the list](docs/split-agents.png)
 
@@ -107,14 +115,18 @@ Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · 
 
 ## What deck reads and writes
 
-- **Reads** the sessions, jobs and transcripts of the Claude Code config dirs on this machine.
-- **Asks** each account's usage from the same endpoint Claude Code's `/usage` uses, with that
-  account's own login, only while the agents tab is open. deck never writes the login (an expired
-  one is renewed by that account's own `claude auth status`, which sends no message) and passes
-  the token to `curl` on standard input, never on the command line.
+- **Reads** the sessions, jobs and transcripts of the Claude Code config dirs and the
+  conversations, annotations, history and transcripts of the Antigravity (`agy`) data dirs on this
+  machine (plus live `agy` daemon state via local `ConversationService` RPC).
+- **Asks** each Claude account's usage from the same endpoint Claude Code's `/usage` uses, with
+  that account's own login, and each `agy` account's login and Gemini quota via `agy login
+  --status` and `agy usage --json`, only while the agents tab is open. deck never writes the login
+  (an expired Claude login is renewed by that account's own `claude auth status`, which sends no
+  message) and passes the token to `curl` on standard input, never on the command line.
 - **Asks GitHub**, through your `gh`, for the state of the pull requests your sessions opened.
-- **Acts** on a session only through `claude` itself (`claude --bg`, `claude attach`, `claude rm`),
-  when you ask.
+- **Acts** on a session only through `claude` (`claude --bg`, `claude attach`, `claude rm`) or
+  `agy` (`agy -p`, `agy --conversation`, `agy agentview`, `UpdateConversation` RPC /
+  `agy conversations clean`), when you ask.
 - **Writes** only its own settings, in `~/.config/deck/`; the ttyd tab writes its systemd user
   service there too, and systemd links it.
 

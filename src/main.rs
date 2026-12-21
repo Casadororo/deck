@@ -1,8 +1,9 @@
-//! deck: every Claude Code session of every account on this computer, in the terminal. Who waits
-//! for you, who works and on which pull requests, how much of each account's limits went, and
-//! each session's own Claude Code, opened inside deck.
+//! deck: every Claude Code and Antigravity (`agy` / Gemini) session of every account on this
+//! computer, in the terminal. Who waits for you, who works and on which pull requests, how much of
+//! each account's limits went, and each session's own CLI, opened inside deck.
 
 mod agents;
+mod agy;
 mod embed;
 mod field;
 mod fleet;
@@ -17,19 +18,22 @@ mod ttyd;
 mod ui;
 mod update;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, TestBackend, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
-use ratatui::{DefaultTerminal, Terminal};
+use ratatui::crossterm::terminal::{EndSynchronizedUpdate, EnterAlternateScreen, enable_raw_mode};
+use ratatui::layout::{Position, Rect, Size};
 
 use saved::Saved;
 use scan::{Scanner, Snapshot};
@@ -54,16 +58,19 @@ struct Armed {
 const FOLLOW: Duration = Duration::from_millis(300);
 
 const HELP: &str = "\
-deck: as sessões do Claude Code de todas as contas desta máquina
+deck: as sessões do Claude Code e do agy (Gemini) de todas as contas desta máquina
 
-Uso: deck [--claude-dir <pasta>]... [--theme <nome>] [--list-themes]
+Uso: deck [--claude-dir <pasta>]... [--agy-dir <pasta>]... [--theme <nome>] [--list-themes]
             [--print | --svg <arquivo>]
      deck update [--check] [--quiet]
      deck keys [<tecla> <ação|null> [aba]]
      deck --version
 
-  --claude-dir <pasta>  lê só esta pasta do Claude Code (repetível); sem ela, lê
-                        $CLAUDE_CONFIG_DIR, ~/.claude e toda ~/.claude-* com sessões
+  --claude-dir <pasta>  lê só esta pasta do Claude Code (repetível); sem nenhuma opção de
+                        pasta, lê $CLAUDE_CONFIG_DIR, ~/.claude, ~/.claude-* e o agy
+  --agy-dir <pasta>     lê esta pasta do Antigravity CLI / Gemini (repetível; sinônimo:
+                        --gemini-dir); sem ela, lê $ANTIGRAVITY_APP_DATA_DIR e
+                        ~/.gemini/antigravity-cli*
   --theme <nome>        tema de cores, como tokyo-night, dracula ou gruvbox; fica salvo
   --links <modo>        browser abre nesta máquina (padrão); terminal mostra links para
                         Ctrl+clique no terminal local. Fica salvo por máquina.
@@ -134,6 +141,7 @@ const PAGE: usize = 10;
 
 /// A new name for an agent, or a session, being written on its own line.
 struct RenameDraft {
+    provider: agy::Provider,
     id: String,
     dir: PathBuf,
     old: String,
@@ -206,8 +214,11 @@ struct App {
     commands: Option<search::Commands>,
     /// Where the theme, the tab, the details panel and the agents' order are kept between runs.
     saved: Saved,
-    /// The agent's Claude Code opened with Enter, live inside deck.
+    /// The agent's Claude Code or `agy` opened with Enter, live inside deck.
     embed: Option<embed::Embed>,
+    /// Live `agy --conversation` panes parked in the background so switching to another
+    /// conversation or pressing `Esc` never kills an active `agy` process/turn.
+    agy_embeds: HashMap<(PathBuf, String), embed::Embed>,
     /// The `vitals` on the PATH as deck opened, or the one installed since: its tab runs it.
     vitals: Option<PathBuf>,
     /// Every tab, as `tabs` in deck's folder lists them, and whether it is on; the ones on, in the
@@ -253,9 +264,17 @@ struct App {
     rename: Option<RenameDraft>,
 }
 
-/// How a Claude Code starts in deck: `claude <args>`, its id and name, the account of its folder,
-/// and the size of its terminal.
-type Start = fn(&[&str], &str, &str, &Path, (u16, u16)) -> io::Result<embed::Embed>;
+/// How an agent CLI starts in deck: `claude <args>` or `agy <args>`, its id and name, the
+/// account folder, optional working directory, and the size of its terminal.
+type Start = fn(
+    agy::Provider,
+    &[&str],
+    &str,
+    &str,
+    &Path,
+    Option<&Path>,
+    (u16, u16),
+) -> io::Result<embed::Embed>;
 
 /// What is left for the loop to do after a key has changed the app.
 #[derive(Debug, PartialEq)]
@@ -327,6 +346,7 @@ impl App {
             keys: keys::Keys::read(&saved),
             saved,
             embed: None,
+            agy_embeds: HashMap::new(),
             vitals: None,
             offer: false,
             installing: None,
@@ -335,8 +355,11 @@ impl App {
             room: Rect::new(0, 0, 80, 24),
             split: false,
             follow: (None, None),
-            attach: |args, id, name, dir, size| {
-                embed::Embed::claude(args, id, name, dir, is_default_dir(dir), size)
+            attach: |provider, args, id, name, dir, cwd, size| match provider {
+                agy::Provider::Claude => {
+                    embed::Embed::claude(args, id, name, dir, is_default_dir(dir), size)
+                }
+                agy::Provider::Agy => embed::Embed::agy(args, id, name, dir, cwd, size),
             },
             claude,
             help: false,
@@ -438,6 +461,7 @@ impl App {
                 .as_ref()
                 .filter(|_| !self.tab.terminal())
                 .map(|embed| ui::AgentPane {
+                    provider: embed.provider,
                     screen: embed.screen(),
                     name: &embed.name,
                     focused: embed.focused,
@@ -468,6 +492,7 @@ impl App {
                 .and_then(|(tab, _)| self.terms.get(tab))
                 .map(embed::Embed::screen),
             term: self.terms.get(&self.tab).map(|pane| ui::AgentPane {
+                provider: pane.provider,
                 screen: pane.screen(),
                 name: &pane.name,
                 focused: pane.focused,
@@ -668,14 +693,24 @@ impl App {
             .as_ref()
             .and_then(|pick| ui::fleet::find(&self.accounts, &self.snap.sessions, pick));
         match picked {
-            Some((account, None)) => add(
-                format!("Abrir o claude agents da conta {}", account.label),
-                enter,
-            ),
-            Some((account, Some(session))) if session.background => add(
-                format!("Abrir a sessão {} (conta {})", session.name, account.label),
-                enter,
-            ),
+            Some((account, None)) => {
+                let label = match account.provider {
+                    agy::Provider::Claude => {
+                        format!("Abrir o claude agents da conta {}", account.label)
+                    }
+                    agy::Provider::Agy => {
+                        format!("Abrir o agy agentview ({})", account.label)
+                    }
+                };
+                add(label, enter);
+            }
+            Some((account, Some(session))) if session.background => {
+                let acct = match account.provider {
+                    agy::Provider::Claude => format!("conta {}", account.label),
+                    agy::Provider::Agy => account.label.clone(),
+                };
+                add(format!("Abrir a sessão {} ({acct})", session.name), enter);
+            }
             _ => {}
         }
         // On a group's line, or a section's: folding it, its name, and its level.
@@ -963,7 +998,7 @@ impl App {
         // Hidden, the agent open beside the list closes, the session goes on: no `claude attach`
         // stays open for a pane that does not show. Shown again, it follows the selection anew.
         if !self.claude {
-            self.embed = None;
+            self.park_embed(false);
         }
         self.follow = (None, None);
         self.message = Some(match self.saved.save_claude(self.claude) {
@@ -1047,9 +1082,19 @@ impl App {
         let command = match tab {
             ui::Tab::Vitals => portable_pty::CommandBuilder::new(self.vitals.as_ref()?),
             ui::Tab::Term { command, .. } => {
-                let mut sh = portable_pty::CommandBuilder::new("sh");
-                sh.args(["-c", command]);
-                sh
+                #[cfg(windows)]
+                let shell = {
+                    let mut cmd = portable_pty::CommandBuilder::new("cmd");
+                    cmd.args(["/C", command]);
+                    cmd
+                };
+                #[cfg(not(windows))]
+                let shell = {
+                    let mut sh = portable_pty::CommandBuilder::new("sh");
+                    sh.args(["-c", command]);
+                    sh
+                };
+                shell
             }
             _ => return None,
         };
@@ -1414,13 +1459,17 @@ impl App {
         }
         if let Some(embed) = self.embed.as_mut().filter(|embed| embed.id == agent.id) {
             embed.focus(true);
+            embed.touched = true;
             return None;
         }
-        self.attach_agent(&agent)
+        let err = self.attach_agent(&agent);
+        if let Some(embed) = self.embed.as_mut() {
+            embed.touched = true;
+        }
+        err
     }
 
-    /// An account's `claude agents`, its own list of sessions, inside deck: where one starts in it,
-    /// or stops.
+    /// An account's `claude agents` or `agy agentview`, its own list of sessions, inside deck.
     fn open_agents(&mut self, dir: &Path) -> Option<String> {
         let account = self.accounts.iter().find(|account| account.dir == dir)?;
         let id = format!("agents {}", dir.display());
@@ -1428,31 +1477,122 @@ impl App {
             embed.focus(true);
             return None;
         }
-        let name = format!("claude agents · conta {}", account.label);
-        self.start(&["agents"], &id, &name, dir)
+        let provider = account.provider;
+        let (args, name): (&[&str], String) = match provider {
+            agy::Provider::Claude => (
+                &["agents"],
+                format!("claude agents · conta {}", account.label),
+            ),
+            agy::Provider::Agy => (&["agentview"], format!("agy agentview · {}", account.label)),
+        };
+        self.start(provider, args, &id, &name, dir, None)
     }
 
-    /// The agent's `claude attach`, with the keys, where the last frame left room for it.
+    /// Parks the open `agy --conversation` pane in `self.agy_embeds` instead of dropping/killing
+    /// it when switching conversations or leaving the pane; drops Claude `attach`, `agy
+    /// agentview`, ended panes, or untouched idle `follow()` previews. Returns `true` if parked.
+    fn park_embed(&mut self, keep_untouched: bool) -> bool {
+        let Some(mut embed) = self.embed.take() else {
+            return false;
+        };
+        if embed.is_agy_conversation() && embed.ended.is_none() {
+            let active = self.snap.sessions.iter().any(|s| {
+                s.claude_dir == embed.dir
+                    && s.id == embed.id
+                    && matches!(
+                        ui::fleet::state(s),
+                        scan::Activity::Working | scan::Activity::Waiting | scan::Activity::Shell
+                    )
+            });
+            if keep_untouched || embed.touched || active {
+                embed.focus(false);
+                self.agy_embeds
+                    .insert((embed.dir.clone(), embed.id.clone()), embed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Terminates any live open or parked `agy` pane for `(dir, id)`, e.g. when archiving/stopping
+    /// the conversation with `Ctrl+X`.
+    fn close_agy_embed(&mut self, dir: &Path, id: &str) {
+        self.agy_embeds.remove(&(dir.to_path_buf(), id.to_string()));
+        if self
+            .embed
+            .as_ref()
+            .is_some_and(|embed| embed.dir == dir && embed.id == id)
+        {
+            self.embed = None;
+        }
+    }
+
+    /// The agent's `claude attach` or `agy --conversation`, with the keys, where the last frame
+    /// left room for it.
     fn attach_agent(&mut self, agent: &scan::Agent) -> Option<String> {
-        self.start(
-            &["attach", &agent.id],
-            &agent.id,
-            &agent.name,
-            &agent.claude_dir,
-        )
+        match agent.provider {
+            agy::Provider::Claude => self.start(
+                agy::Provider::Claude,
+                &["attach", &agent.id],
+                &agent.id,
+                &agent.name,
+                &agent.claude_dir,
+                None,
+            ),
+            agy::Provider::Agy => {
+                // Park any previous live agy conversation before restoring or spawning this one.
+                self.park_embed(false);
+                let key = (agent.claude_dir.clone(), agent.id.clone());
+                if let Some(mut parked) = self.agy_embeds.remove(&key) {
+                    parked.pump();
+                    if parked.ended.is_none() {
+                        parked.name = agent.name.clone();
+                        parked.resize(self.room.height, self.room.width);
+                        parked.focus(true);
+                        self.embed = Some(parked);
+                        return None;
+                    }
+                }
+                self.start(
+                    agy::Provider::Agy,
+                    &["--conversation", &agent.session],
+                    &agent.id,
+                    &agent.name,
+                    &agent.claude_dir,
+                    Some(&agent.cwd),
+                )
+            }
+        }
     }
 
-    /// `claude <args>` in the account of `dir`, in a terminal of its own where the last frame left
-    /// room for it. The one open before ends first: only its terminal, the session goes on.
-    fn start(&mut self, args: &[&str], id: &str, name: &str, dir: &Path) -> Option<String> {
-        self.embed = None;
+    /// `claude <args>` or `agy <args>` in the account of `dir`, in a terminal of its own where
+    /// the last frame left room for it. Live `agy` conversations are parked instead of killed.
+    fn start(
+        &mut self,
+        provider: agy::Provider,
+        args: &[&str],
+        id: &str,
+        name: &str,
+        dir: &Path,
+        cwd: Option<&Path>,
+    ) -> Option<String> {
+        self.park_embed(false);
         let size = (self.room.height, self.room.width);
-        match (self.attach)(args, id, name, dir, size) {
-            Ok(embed) => {
+        match (self.attach)(provider, args, id, name, dir, cwd, size) {
+            Ok(mut embed) => {
+                if embed.dir.as_os_str().is_empty() {
+                    embed.dir = dir.to_path_buf();
+                }
                 self.embed = Some(embed);
                 None
             }
-            Err(error) => Some(format!("claude {}: {error}", args.join(" "))),
+            Err(error) => {
+                let cli = match provider {
+                    agy::Provider::Claude => "claude",
+                    agy::Provider::Agy => "agy",
+                };
+                Some(format!("{cli} {}: {error}", args.join(" ")))
+            }
         }
     }
 
@@ -1478,7 +1618,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|embed| Some(&embed.id) != id.as_ref());
             if other {
-                self.embed = None;
+                self.park_embed(false);
             }
             return other;
         }
@@ -1496,6 +1636,18 @@ impl App {
             embed.focus(false);
         }
         true
+    }
+
+    /// Whether pasting text makes sense right now (focused embedded terminal or an open text input
+    /// field). Used on Windows so navigation keys never wait for paste-burst coalescing.
+    fn accepts_paste(&mut self) -> bool {
+        self.pane().is_some_and(|embed| embed.focused)
+            || (self.tab == ui::Tab::Fleet && self.agents.draft.is_some())
+            || self.agents.naming.is_some()
+            || (self.tab == ui::Tab::Fleet && self.agents.grouping.is_some())
+            || self.rename.is_some()
+            || (self.agents.typing && self.tab == ui::Tab::Fleet)
+            || self.picker.is_some()
     }
 
     /// Text pasted: the agent's, while it has the keys; the new session's prompt, or typed into a
@@ -1561,12 +1713,28 @@ impl App {
         for tab in ended {
             self.terms.remove(&tab);
         }
+        // Keep parked `agy` conversations drained so their ConPTY/PTY output pipe never fills up
+        // and stalls a running turn in the background.
+        let mut parked_ended = Vec::new();
+        for (key, pane) in &mut self.agy_embeds {
+            pane.pump();
+            if pane.ended.is_some() {
+                parked_ended.push(key.clone());
+            }
+        }
+        for key in parked_ended {
+            self.agy_embeds.remove(&key);
+        }
         let Some(embed) = self.embed.as_mut() else {
             return changed;
         };
         let changed = embed.pump() || changed;
         if let Some(why) = embed.ended.take() {
-            self.message = Some(format!("claude attach de {} {why}", embed.name));
+            let what = match embed.provider {
+                agy::Provider::Claude => "claude attach",
+                agy::Provider::Agy => "agy",
+            };
+            self.message = Some(format!("{what} de {} {why}", embed.name));
             self.embed = None;
             return true;
         }
@@ -1617,6 +1785,7 @@ impl App {
             ));
         }
         self.rename = Some(RenameDraft {
+            provider: agent.provider,
             id: agent.id.clone(),
             dir: agent.claude_dir.clone(),
             old: agent.name.clone(),
@@ -1647,13 +1816,17 @@ impl App {
                     return Next::Draw;
                 }
                 let said = format!("«{}» agora se chama «{name}»", draft.old);
-                match self.embed.as_mut().filter(|embed| embed.id == draft.id) {
-                    Some(embed) => {
+                match (
+                    draft.provider,
+                    self.embed.as_mut().filter(|embed| embed.id == draft.id),
+                ) {
+                    (agy::Provider::Claude, Some(embed)) => {
                         agents::type_rename(embed, &name);
                         self.message = Some(said);
                     }
-                    None => {
+                    _ => {
                         let rename = agents::Session::Rename {
+                            provider: draft.provider,
                             id: draft.id,
                             dir: draft.dir,
                             name,
@@ -1685,9 +1858,15 @@ impl App {
             return Next::Draw;
         };
         let target = if agent.background {
-            agents::Stop::Remove {
-                id: agent.id.clone(),
-                dir: agent.claude_dir.clone(),
+            match agent.provider {
+                agy::Provider::Claude => agents::Stop::Remove {
+                    id: agent.id.clone(),
+                    dir: agent.claude_dir.clone(),
+                },
+                agy::Provider::Agy => agents::Stop::AgyArchive {
+                    session: agent.session.clone(),
+                    dir: agent.claude_dir.clone(),
+                },
             }
         } else if agent.activity == scan::Activity::Gone {
             self.message = Some("esse agente já encerrou".into());
@@ -1704,10 +1883,14 @@ impl App {
             && (armed.id.as_str(), armed.name.as_str()) == (agent.id.as_str(), agent.name.as_str())
             && armed.at.elapsed() < ARM
         {
+            if matches!(armed.target, agents::Stop::AgyArchive { .. }) {
+                self.close_agy_embed(&agent.claude_dir, &agent.id);
+            }
             self.dying = armed.dead;
             return Next::Stop(armed.target);
         }
         let dead = (!agent.session.is_empty()).then(|| saved::Dead {
+            provider: agent.provider,
             at: 0,
             name: agent.name.clone(),
             session: agent.session.clone(),
@@ -1732,7 +1915,9 @@ impl App {
         self.stopping = None;
         let dying = self.dying.take();
         self.message = Some(match (answer, dying) {
-            (Ok(said), Some(dead)) => {
+            (Ok(said), Some(dead))
+                if dead.provider == agy::Provider::Claude || !said.contains("removida do agy") =>
+            {
                 let dead = saved::Dead {
                     at: scan::now(),
                     ..dead
@@ -1746,7 +1931,7 @@ impl App {
                     (Ok(()), None) => said,
                 }
             }
-            (Ok(said), None) => said,
+            (Ok(said), _) => said,
             (Err(error), _) => error,
         });
     }
@@ -1788,6 +1973,7 @@ impl App {
         };
         let dead = menu.dead[menu.selected].clone();
         let session = agents::Session::Recover {
+            provider: dead.provider,
             session: dead.session.clone(),
             dir: dead.dir,
             cwd: dead.cwd,
@@ -2061,6 +2247,7 @@ impl App {
 
     /// What a key does to the app; what needs the terminal or the disk is left for the loop.
     fn press(&mut self, key: KeyEvent) -> Next {
+        let key = normalize_key(key);
         // While the agent has the keys, or a terminal tab, they are all its own, Ctrl+C and Esc
         // included; only Ctrl+Z, which leaves a `claude attach` anywhere, and Ctrl+], come back
         // to deck.
@@ -2200,9 +2387,17 @@ impl App {
             // On the wide screen, it stays closed until the selection moves on.
             KeyCode::Esc if self.embed.is_some() => {
                 self.follow.1 = None;
-                if let Some(embed) = self.embed.take() {
-                    self.message = Some(format!("{} fechado; a sessão segue rodando", embed.name));
-                }
+                let name = self
+                    .embed
+                    .as_ref()
+                    .map(|embed| embed.name.clone())
+                    .unwrap_or_default();
+                let parked = self.park_embed(true);
+                self.message = Some(if parked {
+                    format!("{name} em segundo plano; a conversa segue rodando")
+                } else {
+                    format!("{name} fechado; a sessão segue rodando")
+                });
             }
             _ => return self.fleet_key(key),
         }
@@ -2438,20 +2633,28 @@ impl App {
     /// others. One put away with Ctrl+S comes back as it was.
     fn new_session(&mut self) -> Option<String> {
         if self.accounts.is_empty() {
-            return Some("nenhuma conta do Claude Code para a sessão".into());
+            return Some("nenhuma conta do Claude Code nem do agy para a sessão".into());
         }
         if let Some(kept) = self.agents.kept.take() {
             self.agents.draft = Some(kept);
             return None;
         }
         let folders = self.folders(self.chosen_folder().into_iter().collect());
-        let (model, effort) = self.saved.choice();
         // The account of the last one, while it is still one of deck's; else auto.
         let account = self.saved.account().and_then(|label| {
             self.accounts
                 .iter()
                 .position(|account| account.label == label)
         });
+        let auto = ui::fleet::roomiest(&self.accounts, &self.snap.sessions, self.snap.now);
+        let provider = account
+            .or(auto)
+            .and_then(|at| self.accounts.get(at))
+            .map_or(agy::Provider::Claude, |a| a.provider);
+        let (model, effort) = match provider {
+            agy::Provider::Claude => self.saved.choice(),
+            agy::Provider::Agy => self.saved.agy_choice(),
+        };
         self.agents.draft = Some(ui::fleet::Draft {
             folders,
             account,
@@ -2507,6 +2710,7 @@ impl App {
         };
         let before = (draft.model, draft.effort);
         let account = draft.account;
+        let before_provider = ui::fleet::draft_provider(draft, &self.accounts, auto);
         let did = select_key(draft, key, &self.accounts, auto);
         let fields = ui::fleet::Draft::FIELDS;
         let step = |field: usize, ahead: bool| cycle(field, fields, ahead);
@@ -2534,12 +2738,24 @@ impl App {
             },
             _ => {}
         }
-        // The model, the effort and the account stay for the next session, also after deck
-        // restarts.
-        if let Some(draft) = self.agents.draft.as_ref()
-            && (draft.model, draft.effort) != before
-        {
-            self.message = self.saved.save_choice(draft.model, draft.effort).err();
+        // Switching between a Claude Code account and an `agy` account loads that provider's saved
+        // model and effort so the index always matches the provider's model list.
+        if let Some(draft) = self.agents.draft.as_mut() {
+            let now_provider = ui::fleet::draft_provider(draft, &self.accounts, auto);
+            if now_provider != before_provider {
+                let (model, effort) = match now_provider {
+                    agy::Provider::Claude => self.saved.choice(),
+                    agy::Provider::Agy => self.saved.agy_choice(),
+                };
+                draft.model = model;
+                draft.effort = effort;
+            } else if (draft.model, draft.effort) != before {
+                self.message = match now_provider {
+                    agy::Provider::Claude => self.saved.save_choice(draft.model, draft.effort),
+                    agy::Provider::Agy => self.saved.save_agy_choice(draft.model, draft.effort),
+                }
+                .err();
+            }
         }
         if let Some(draft) = self.agents.draft.as_ref()
             && draft.account != account
@@ -2568,14 +2784,20 @@ impl App {
             .get(draft.folder)
             .cloned()
             .or_else(|| std::env::current_dir().ok())?;
+        let models = ui::fleet::models_for(account.provider);
+        let model = models.get(draft.model).copied().unwrap_or(models[0]);
         let session = agents::Session::New {
+            provider: account.provider,
             dir: account.dir.clone(),
             cwd,
-            model: ui::fleet::MODELS[draft.model].into(),
+            model: model.into(),
             effort: (draft.effort > 0).then(|| ui::fleet::EFFORTS[draft.effort].into()),
             prompt: draft.prompt.text.trim().into(),
         };
-        let said = format!("começando a sessão na conta {}…", account.label);
+        let said = match account.provider {
+            agy::Provider::Claude => format!("começando a sessão na conta {}…", account.label),
+            agy::Provider::Agy => format!("começando a sessão no {}…", account.label),
+        };
         let said = self.run_session(session, said);
         if let Some(draft) = self.agents.draft.as_mut() {
             draft.starting = self.starting.is_some();
@@ -2635,9 +2857,16 @@ impl App {
             }
             None if session.activity == scan::Activity::Gone && session.background => {
                 let said = format!("trazendo {} de volta…", session.name);
-                let respawn = agents::Session::Respawn {
-                    id: session.id.clone(),
-                    dir: session.claude_dir.clone(),
+                let respawn = match session.provider {
+                    agy::Provider::Claude => agents::Session::Respawn {
+                        id: session.id.clone(),
+                        dir: session.claude_dir.clone(),
+                    },
+                    agy::Provider::Agy => agents::Session::AgyContinue {
+                        session: session.session.clone(),
+                        dir: session.claude_dir.clone(),
+                        cwd: session.cwd.clone(),
+                    },
                 };
                 self.run_session(respawn, said)
             }
@@ -3273,9 +3502,16 @@ impl App {
 
 /// A session stopped at its limit, continued under its own id.
 fn continued(session: &scan::Agent) -> agents::Session {
-    agents::Session::Continue {
-        id: session.id.clone(),
-        dir: session.claude_dir.clone(),
+    match session.provider {
+        agy::Provider::Claude => agents::Session::Continue {
+            id: session.id.clone(),
+            dir: session.claude_dir.clone(),
+        },
+        agy::Provider::Agy => agents::Session::AgyContinue {
+            session: session.session.clone(),
+            dir: session.claude_dir.clone(),
+            cwd: session.cwd.clone(),
+        },
     }
 }
 
@@ -3323,8 +3559,9 @@ fn shown(all: &[(ui::Tab, bool)], inside: bool) -> Vec<ui::Tab> {
 
 /// The `vitals` on the PATH, the one a terminal would run.
 fn find_vitals() -> Option<PathBuf> {
+    let bin = format!("vitals{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("vitals"))
+        .map(|dir| dir.join(&bin))
         .find(|path| path.is_file())
 }
 
@@ -3369,7 +3606,8 @@ fn stepped<T: Clone + PartialEq>(lines: &[T], at: Option<&T>, delta: isize) -> O
 }
 
 fn main() -> io::Result<()> {
-    let mut dirs = Vec::new();
+    let mut claude_explicit = Vec::new();
+    let mut agy_explicit = Vec::new();
     let mut print = false;
     let mut svg = None;
     let mut chosen = None;
@@ -3384,8 +3622,12 @@ fn main() -> io::Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--claude-dir" => match args.next() {
-                Some(dir) => dirs.push(PathBuf::from(dir)),
+                Some(dir) => claude_explicit.push(PathBuf::from(dir)),
                 None => return usage("--claude-dir precisa de uma pasta"),
+            },
+            "--agy-dir" | "--gemini-dir" => match args.next() {
+                Some(dir) => agy_explicit.push(PathBuf::from(dir)),
+                None => return usage("--agy-dir precisa de uma pasta"),
             },
             "--print" => print = true,
             "--svg" => match args.next() {
@@ -3421,10 +3663,31 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let dirs = if dirs.is_empty() { claude_dirs() } else { dirs };
+    let sources: Vec<(PathBuf, agy::Provider)> =
+        if claude_explicit.is_empty() && agy_explicit.is_empty() {
+            claude_dirs()
+                .into_iter()
+                .map(|dir| (dir, agy::Provider::Claude))
+                .chain(agy::dirs().into_iter().map(|dir| (dir, agy::Provider::Agy)))
+                .collect()
+        } else {
+            claude_explicit
+                .into_iter()
+                .map(|dir| (dir, agy::Provider::Claude))
+                .chain(
+                    agy_explicit
+                        .into_iter()
+                        .map(|dir| (dir, agy::Provider::Agy)),
+                )
+                .collect()
+        };
     let mut app = App::new(Saved { dir: saved::dir() }, chosen);
-    app.accounts = fleet::Account::of(&dirs);
-    let mut scanner = Scanner::new(dirs);
+    app.accounts = fleet::Account::of_sources(&sources);
+    app.agents.together = app
+        .saved
+        .together_saved()
+        .unwrap_or_else(|| ui::fleet::mixed_providers(&app.accounts));
+    let mut scanner = Scanner::with_sources(sources);
     if let Some(mode) = link_mode.filter(|_| !print) {
         app.saved.save_links(mode).map_err(io::Error::other)?;
     }
@@ -3488,10 +3751,489 @@ fn main() -> io::Result<()> {
             app.updating = Some(receive);
         }
     }
-    let mut terminal = ratatui::init();
+    let mut terminal = init_terminal()?;
     let result = run(&mut terminal, scanner, &mut app);
-    ratatui::restore();
+    restore_terminal();
     result
+}
+
+/// Strips `CONTROL | ALT` from characters composed with Windows `AltGr` (Right Alt), such as `ç`,
+/// `é`, `É`, and ABNT2 punctuation (`/` / `?`), so every text field, filter, and embedded terminal
+/// receives the character plainly instead of discarding it or prefixing it with ESC.
+fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    if let KeyCode::Char(c) = key.code {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let altgr = (ctrl && alt && (!c.is_ascii() || (cfg!(windows) && c.is_ascii_punctuation())))
+            || (cfg!(windows) && alt && !ctrl && !c.is_ascii());
+        if altgr {
+            key.modifiers
+                .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        }
+    }
+    key
+}
+
+/// How long to wait after the first pasteable key on Windows to detect whether another key from a
+/// clipboard paste is already queued (far below human typing >= 50 ms and key repeat >= 30 ms).
+const PASTE_FIRST_GAP: Duration = Duration::from_millis(5);
+/// How long to keep draining subsequent chunks once a Windows paste burst is underway.
+const PASTE_CONT_GAP: Duration = Duration::from_millis(15);
+/// How long to wait for the closing `ESC [ 2 0 1 ~` inside an explicit bracketed paste sequence.
+const PASTE_BRACKET_GAP: Duration = Duration::from_millis(50);
+const PASTE_OPEN: [char; 5] = ['[', '2', '0', '0', '~'];
+const PASTE_CLOSE: [char; 5] = ['[', '2', '0', '1', '~'];
+
+/// Extracts the pasted character and whether it came from CR/Enter, or `None` for non-pasteable
+/// navigation / shortcut keys.
+fn paste_char(key: KeyEvent) -> Option<(char, bool)> {
+    let key = normalize_key(key);
+    let mods = key.modifiers;
+    if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Enter if !mods.contains(KeyModifiers::SHIFT) => Some(('\n', true)),
+        KeyCode::Char('\r') => Some(('\n', true)),
+        KeyCode::Char('\n') => Some(('\n', false)),
+        KeyCode::Tab => Some(('\t', false)),
+        KeyCode::Char(c) if !c.is_control() => Some((c, false)),
+        _ => None,
+    }
+}
+
+/// Coalesces Windows console paste bursts into `Event::Paste(String)`.
+///
+/// On Windows, `crossterm` reads Win32 `INPUT_RECORD`s via `ReadConsoleInputW` without
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT`, so it never emits `Event::Paste`. Pasting in Windows Terminal
+/// or ConHost delivers clipboard text either as a rapid burst of `KeyEvent`s (where every newline
+/// arrives as `KeyCode::Enter` and would otherwise submit immediately) or as literal
+/// `ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~` key events, and delivers non-ASCII Unicode characters via
+/// synthetic `VK_MENU` `KeyEventKind::Release` events without a preceding `Press`.
+#[derive(Default)]
+struct InputCoalescer {
+    pending: VecDeque<Event>,
+    pressed_chars: HashSet<char>,
+}
+
+impl InputCoalescer {
+    fn pop_pending(&mut self) -> Option<Event> {
+        self.pending.pop_front()
+    }
+
+    fn record_press(&mut self, code: KeyCode) {
+        if let KeyCode::Char(c) = code {
+            if self.pressed_chars.len() > 64 {
+                self.pressed_chars.clear();
+            }
+            self.pressed_chars.insert(c);
+            for lower in c.to_lowercase() {
+                self.pressed_chars.insert(lower);
+            }
+        }
+    }
+
+    fn take_pressed_release(&mut self, code: KeyCode) -> bool {
+        let KeyCode::Char(c) = code else {
+            return matches!(code, KeyCode::Enter | KeyCode::Tab);
+        };
+        let mut removed = self.pressed_chars.remove(&c);
+        for lower in c.to_lowercase() {
+            removed |= self.pressed_chars.remove(&lower);
+        }
+        removed
+    }
+
+    /// Processes a freshly read event on Windows, returning either the event itself (with synthetic
+    /// `VK_MENU` Unicode releases promoted to `Press`) or a coalesced `Event::Paste(String)`. Any
+    /// trailing non-paste event is queued into `self.pending` so nothing is ever lost.
+    fn coalesce<F>(
+        &mut self,
+        first: Event,
+        accepts_paste: bool,
+        mut poll_read: F,
+    ) -> io::Result<Event>
+    where
+        F: FnMut(Duration) -> io::Result<Option<Event>>,
+    {
+        match first {
+            Event::FocusGained | Event::FocusLost => {
+                self.pressed_chars.clear();
+                return Ok(first);
+            }
+            Event::Key(_) => {}
+            other => return Ok(other),
+        }
+        let Event::Key(raw_key) = first else {
+            unreachable!()
+        };
+        let norm = normalize_key(raw_key);
+        let (first_event, first_was_synthetic) = match raw_key.kind {
+            KeyEventKind::Release => {
+                if self.take_pressed_release(norm.code) {
+                    return Ok(Event::Key(raw_key));
+                }
+                if let KeyCode::Char(c) = norm.code
+                    && !c.is_ascii()
+                {
+                    let promoted = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                    (Event::Key(promoted), true)
+                } else {
+                    return Ok(Event::Key(raw_key));
+                }
+            }
+            KeyEventKind::Press => {
+                self.record_press(norm.code);
+                (Event::Key(raw_key), false)
+            }
+            KeyEventKind::Repeat => return Ok(Event::Key(raw_key)),
+        };
+
+        if !accepts_paste {
+            return Ok(first_event);
+        }
+
+        // Literal `ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~` delivered as raw Win32 key events.
+        if !first_was_synthetic && norm.code == KeyCode::Esc && norm.modifiers.is_empty() {
+            return self.coalesce_literal_bracketed(first_event, &mut poll_read);
+        }
+
+        let Event::Key(first_key) = first_event else {
+            unreachable!()
+        };
+        let Some((first_ch, first_is_cr)) = paste_char(first_key) else {
+            return Ok(first_event);
+        };
+
+        let mut text = String::new();
+        text.push(first_ch);
+        let mut prev_was_cr = first_is_cr;
+        let mut count = 1usize;
+        let mut saw_release_between_keys = first_was_synthetic;
+        let mut saw_release_since_last_press = first_was_synthetic;
+        let mut second_raw: Option<Event> = None;
+        let first_deadline = Instant::now() + PASTE_FIRST_GAP;
+
+        loop {
+            let wait = if count < 2 {
+                let Some(left) = first_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                left
+            } else {
+                PASTE_CONT_GAP
+            };
+            let Some(ev) = poll_read(wait)? else {
+                break;
+            };
+            match ev {
+                Event::Key(k) if k.kind == KeyEventKind::Release => {
+                    let nk = normalize_key(k);
+                    if self.take_pressed_release(nk.code) {
+                        saw_release_since_last_press = true;
+                    } else if let KeyCode::Char(c) = nk.code
+                        && !c.is_ascii()
+                    {
+                        saw_release_between_keys = true;
+                        saw_release_since_last_press = true;
+                        text.push(c);
+                        prev_was_cr = false;
+                        count += 1;
+                    }
+                }
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    let nk = normalize_key(k);
+                    if let Some((ch, is_cr)) = paste_char(nk) {
+                        self.record_press(nk.code);
+                        if saw_release_since_last_press {
+                            saw_release_between_keys = true;
+                        }
+                        saw_release_since_last_press = false;
+                        if count == 1 {
+                            second_raw = Some(Event::Key(k));
+                        }
+                        if ch == '\n' && !is_cr && prev_was_cr {
+                            prev_was_cr = false;
+                        } else {
+                            text.push(ch);
+                            prev_was_cr = is_cr;
+                        }
+                        count += 1;
+                    } else {
+                        self.pending.push_back(Event::Key(k));
+                        break;
+                    }
+                }
+                Event::Key(_) => {}
+                other => {
+                    self.pending.push_back(other);
+                    break;
+                }
+            }
+        }
+
+        // Distinguish clipboard pastes from a human rolling two fingers on two keys (e.g. `y` +
+        // `Enter` where both Presses arrive before any Release).
+        if count >= 3 || (count == 2 && saw_release_between_keys) {
+            Ok(Event::Paste(text))
+        } else {
+            if let Some(second) = second_raw {
+                self.pending.push_front(second);
+            }
+            Ok(first_event)
+        }
+    }
+
+    fn coalesce_literal_bracketed<F>(
+        &mut self,
+        esc_event: Event,
+        poll_read: &mut F,
+    ) -> io::Result<Event>
+    where
+        F: FnMut(Duration) -> io::Result<Option<Event>>,
+    {
+        let mut buffered: Vec<Event> = Vec::new();
+        let mut matched = 0usize;
+        while matched < PASTE_OPEN.len() {
+            let Some(ev) = poll_read(PASTE_FIRST_GAP)? else {
+                self.pending.extend(buffered);
+                return Ok(esc_event);
+            };
+            match ev {
+                Event::Key(k) if k.kind == KeyEventKind::Release => {
+                    let _ = self.take_pressed_release(normalize_key(k).code);
+                }
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press
+                        && normalize_key(k).code == KeyCode::Char(PASTE_OPEN[matched]) =>
+                {
+                    self.record_press(normalize_key(k).code);
+                    buffered.push(Event::Key(k));
+                    matched += 1;
+                }
+                other => {
+                    buffered.push(other);
+                    self.pending.extend(buffered);
+                    return Ok(esc_event);
+                }
+            }
+        }
+
+        let mut text = String::new();
+        let mut prev_was_cr = false;
+        let mut in_close: Option<usize> = None;
+        while let Some(ev) = poll_read(PASTE_BRACKET_GAP)? {
+            match ev {
+                Event::Key(k) if k.kind == KeyEventKind::Release => {
+                    let nk = normalize_key(k);
+                    if !self.take_pressed_release(nk.code)
+                        && let KeyCode::Char(c) = nk.code
+                        && !c.is_ascii()
+                    {
+                        in_close = None;
+                        text.push(c);
+                        prev_was_cr = false;
+                    }
+                }
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    let nk = normalize_key(k);
+                    if nk.code == KeyCode::Esc && nk.modifiers.is_empty() {
+                        in_close = Some(0);
+                        continue;
+                    }
+                    if let Some(pos) = in_close {
+                        if nk.code == KeyCode::Char(PASTE_CLOSE[pos]) {
+                            self.record_press(nk.code);
+                            if pos + 1 == PASTE_CLOSE.len() {
+                                break;
+                            }
+                            in_close = Some(pos + 1);
+                            continue;
+                        }
+                        for &c in &PASTE_CLOSE[..pos] {
+                            text.push(c);
+                        }
+                        in_close = None;
+                    }
+                    if let Some((ch, is_cr)) = paste_char(nk) {
+                        self.record_press(nk.code);
+                        if ch == '\n' && !is_cr && prev_was_cr {
+                            prev_was_cr = false;
+                        } else {
+                            text.push(ch);
+                            prev_was_cr = is_cr;
+                        }
+                    } else {
+                        self.pending.push_back(Event::Key(k));
+                        break;
+                    }
+                }
+                Event::Key(_) => {}
+                other => {
+                    self.pending.push_back(other);
+                    break;
+                }
+            }
+        }
+        Ok(Event::Paste(text))
+    }
+}
+
+/// Terminal backed by `SyncBackend` so every frame is emitted atomically inside DEC Mode 2026
+/// synchronized output with the hardware cursor hidden before cell diffs and positioned *before*
+/// being shown — eliminating cursor flicker over animated spinners (`1 trabalhando`, embedded
+/// `claude` / `agy` panes) and while typing.
+type Screen = Terminal<SyncBackend<io::Stdout>>;
+
+/// Shared in-memory byte buffer fed to `CrosstermBackend` so `Backend::draw` / `clear_region`
+/// never flush mid-frame to the OS terminal pipe.
+#[derive(Clone, Default)]
+struct FrameBuf(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl Write for FrameBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct SyncBackend<W: Write> {
+    inner: CrosstermBackend<FrameBuf>,
+    buf: FrameBuf,
+    out: W,
+    in_frame: bool,
+    want_show: bool,
+    want_pos: Option<Position>,
+    was_shown: bool,
+    last_pos: Option<Position>,
+}
+
+impl<W: Write> SyncBackend<W> {
+    fn new(out: W) -> Self {
+        let buf = FrameBuf(std::rc::Rc::new(std::cell::RefCell::new(
+            Vec::with_capacity(64 * 1024),
+        )));
+        Self {
+            inner: CrosstermBackend::new(buf.clone()),
+            buf,
+            out,
+            in_frame: false,
+            want_show: false,
+            want_pos: None,
+            was_shown: true,
+            last_pos: None,
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        if !self.in_frame {
+            let mut buf = self.buf.0.borrow_mut();
+            // DEC Mode 2026 (Synchronized Output) + Hide Cursor before any cell diff or clear.
+            buf.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
+            self.in_frame = true;
+        }
+    }
+}
+
+impl<W: Write> Backend for SyncBackend<W> {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        let mut iter = content.peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+        self.begin_frame();
+        self.inner.draw(iter)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.want_show = false;
+        self.want_pos = None;
+        Ok(())
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.want_show = true;
+        Ok(())
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.want_pos = Some(position.into());
+        Ok(())
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.clear_region(ClearType::All)
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.begin_frame();
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let cursor_changed =
+            self.want_show != self.was_shown || (self.want_show && self.want_pos != self.last_pos);
+        if !self.in_frame && !cursor_changed {
+            return Ok(());
+        }
+        self.begin_frame();
+        {
+            let mut buf = self.buf.0.borrow_mut();
+            if self.want_show {
+                // Always position the cursor *before* showing it so it never flashes at the last
+                // updated cell (like `1 trabalhando` or a spinner inside Claude / `agy`).
+                if let Some(pos) = self.want_pos {
+                    write!(buf, "\x1b[{};{}H", pos.y + 1, pos.x + 1)?;
+                }
+                buf.extend_from_slice(b"\x1b[?25h");
+            }
+            buf.extend_from_slice(b"\x1b[?2026l");
+            self.out.write_all(&buf)?;
+            buf.clear();
+        }
+        self.out.flush()?;
+        self.in_frame = false;
+        self.was_shown = self.want_show;
+        self.last_pos = self.want_pos;
+        Ok(())
+    }
+}
+
+fn init_terminal() -> io::Result<Screen> {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
+    enable_raw_mode()?;
+    ratatui::crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+    Terminal::new(SyncBackend::new(io::stdout()))
+}
+
+fn restore_terminal() {
+    let _ = ratatui::crossterm::execute!(io::stdout(), EndSynchronizedUpdate, Show);
+    ratatui::restore();
 }
 
 /// `deck update`: deck's newest version, downloaded from its release or built from its
@@ -3536,7 +4278,7 @@ impl Drop for MouseCapture {
     }
 }
 
-fn run(terminal: &mut DefaultTerminal, mut scanner: Scanner, app: &mut App) -> io::Result<()> {
+fn run(terminal: &mut Screen, mut scanner: Scanner, app: &mut App) -> io::Result<()> {
     let _mouse = MouseCapture::enable()?;
     // The disk and the processes read on a thread of their own: a scan takes tens of
     // milliseconds, which the keys and the agent's terminal would otherwise wait at every RESCAN.
@@ -3558,6 +4300,7 @@ fn run(terminal: &mut DefaultTerminal, mut scanner: Scanner, app: &mut App) -> i
     let started = Instant::now();
     let mut drawn = ui::Drawn::default();
     let mut draw = true;
+    let mut input = InputCoalescer::default();
     loop {
         // A frame when something changed: a key, the mouse, what the agent wrote, or the
         // spinner's turn, which also brings what the disk said since the last one.
@@ -3585,10 +4328,33 @@ fn run(terminal: &mut DefaultTerminal, mut scanner: Scanner, app: &mut App) -> i
         }
         // An agent's terminal changes many times a second, shown at a terminal's 60 frames; a key
         // wakes the loop at once anyway.
-        let wait = if app.pane().is_some() { 16 } else { 150 };
-        if event::poll(Duration::from_millis(wait))? {
+        let wait = if app.pane().is_some() || !app.agy_embeds.is_empty() {
+            16
+        } else {
+            150
+        };
+        let next_event = if let Some(ev) = input.pop_pending() {
+            Some(ev)
+        } else if event::poll(Duration::from_millis(wait))? {
+            let raw = event::read()?;
+            let ev = if cfg!(windows) {
+                input.coalesce(raw, app.accepts_paste(), |timeout| {
+                    if event::poll(timeout)? {
+                        Ok(Some(event::read()?))
+                    } else {
+                        Ok(None)
+                    }
+                })?
+            } else {
+                raw
+            };
+            Some(ev)
+        } else {
+            None
+        };
+        if let Some(ev) = next_event {
             draw = true;
-            let next = match event::read()? {
+            let next = match ev {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.press(key),
                 Event::Mouse(mouse) => app.mouse(mouse, &drawn),
                 Event::Paste(text) => {
@@ -3759,18 +4525,30 @@ fn open_all(links: &[String]) -> String {
 
 /// Opens a link in the browser, without waiting for it.
 fn launch(url: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
     };
-    let mut child = Command::new(opener)
-        .arg(url)
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("{opener}: {error}"))?;
+        .map_err(|error| format!("navegador: {error}"))?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }
@@ -3782,7 +4560,7 @@ fn claude_dirs() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .into_iter()
         .collect();
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = agy::home_dir() {
         let mut found: Vec<PathBuf> = std::fs::read_dir(&home)
             .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
             .unwrap_or_default();
@@ -3799,7 +4577,7 @@ fn claude_dirs() -> Vec<PathBuf> {
     }
     let mut unique: Vec<PathBuf> = Vec::new();
     for dir in dirs {
-        let real = dir.canonicalize().unwrap_or(dir);
+        let real = agy::clean_path(dir.canonicalize().unwrap_or(dir));
         if !unique.contains(&real) {
             unique.push(real);
         }
@@ -3808,7 +4586,15 @@ fn claude_dirs() -> Vec<PathBuf> {
 }
 
 fn is_default_dir(dir: &Path) -> bool {
-    std::env::var_os("HOME").is_some_and(|home| Path::new(&home).join(".claude") == dir)
+    agy::home_dir().is_some_and(|home| {
+        let default = home.join(".claude");
+        default == dir
+            || dir
+                .canonicalize()
+                .ok()
+                .zip(default.canonicalize().ok())
+                .is_some_and(|(a, b)| a == b)
+    })
 }
 
 fn print_screen(app: &App, svg: Option<&Path>) -> io::Result<()> {
@@ -3922,6 +4708,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_keys_are_the_agents_while_it_has_them_and_ctrl_z_gives_them_back() {
         // ponytail: on GitHub's hosted runners the bytes written to the pty never reach `od`
@@ -4260,6 +5047,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_ttyd_tab_is_off_until_turned_on_and_never_in_the_deck_ttyd_opened() {
         let all = ui::parse_tabs("");
@@ -4354,14 +5142,24 @@ mod tests {
         let dir = scratch("fleet-enter");
         let mut app = open(&dir);
         // A program in a terminal of its own that says what deck ran, and in which account.
-        app.attach = |args, id, name, dir, size| {
-            let mut command = portable_pty::CommandBuilder::new("sh");
-            let said = format!(
-                "echo claude {} em {}; exec cat",
-                args.join(" "),
-                dir.display()
-            );
-            command.args(["-c", &said]);
+        app.attach = |provider, args, id, name, dir, _cwd, size| {
+            let cli = match provider {
+                agy::Provider::Claude => "claude",
+                agy::Provider::Agy => "agy",
+            };
+            let said = format!("{cli} {} em {}", args.join(" "), dir.display());
+            #[cfg(windows)]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("cmd");
+                cmd.args(["/C", &format!("echo {said} & more")]);
+                cmd
+            };
+            #[cfg(not(windows))]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("sh");
+                cmd.args(["-c", &format!("echo {said}; exec cat")]);
+                cmd
+            };
             embed::Embed::spawn(command, id, name, size)
         };
         let wait = |app: &mut App, text: &str| {
@@ -4814,9 +5612,19 @@ mod tests {
     fn a_session_that_starts_waiting_shows_in_a_corner_until_esc_or_answered_and_ctrl_o_opens_it() {
         let dir = scratch("notice");
         let mut app = open(&dir);
-        app.attach = |_, id, name, _, size| {
-            let mut command = portable_pty::CommandBuilder::new("sh");
-            command.args(["-c", "exec cat"]);
+        app.attach = |_, _, id, name, _, _, size| {
+            #[cfg(windows)]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("cmd");
+                cmd.args(["/C", "more"]);
+                cmd
+            };
+            #[cfg(not(windows))]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("sh");
+                cmd.args(["-c", "exec cat"]);
+                cmd
+            };
             embed::Embed::spawn(command, id, name, size)
         };
         fleet(&mut app);
@@ -5269,5 +6077,428 @@ mod tests {
         let app = open(&dir);
         assert_eq!(THEMES[app.theme].name, "Dracula");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_sessions_support_new_session_attach_rename_archive_and_recover() {
+        let dir = scratch("agy-app");
+        let mut app = open(&dir);
+        app.run = |session| Ok(format!("{session:?}"));
+        app.attach = |provider, args, id, name, dir, _cwd, size| {
+            let cli = match provider {
+                agy::Provider::Claude => "claude",
+                agy::Provider::Agy => "agy",
+            };
+            let said = format!("{cli} {} em {}", args.join(" "), dir.display());
+            #[cfg(windows)]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("cmd");
+                cmd.args(["/C", &format!("echo {said} & more")]);
+                cmd
+            };
+            #[cfg(not(windows))]
+            let command = {
+                let mut cmd = portable_pty::CommandBuilder::new("sh");
+                cmd.args(["-c", &format!("echo {said}; exec cat")]);
+                cmd
+            };
+            let mut embed = embed::Embed::spawn(command, id, name, size)?;
+            embed.provider = provider;
+            Ok(embed)
+        };
+        let claude_dir = PathBuf::from("/home/ana/.claude");
+        let agy_dir = PathBuf::from("/home/ana/.gemini/antigravity-cli");
+        app.accounts = fleet::Account::of_sources(&[
+            (claude_dir.clone(), agy::Provider::Claude),
+            (agy_dir.clone(), agy::Provider::Agy),
+        ]);
+        let mut agy_session = scan::Agent::made_up(
+            "3ab36954-4270-49ef-9908-d22b05c74c87",
+            "Deck Agy",
+            Activity::Working,
+        );
+        agy_session.provider = agy::Provider::Agy;
+        agy_session.claude_dir = agy_dir.clone();
+        agy_session.cwd = PathBuf::from("/home/ana/code/deck");
+        agy_session.session = agy_session.id.clone();
+        app.set(Snapshot {
+            sessions: vec![agy_session.clone()],
+            ..Snapshot::default()
+        });
+        press(&mut app, KeyCode::Char('1'));
+
+        // Space -> switch account to agy -> model list switches to Gemini models.
+        app.act(keys::Action::New);
+        let draft = app.agents.draft.as_mut().unwrap();
+        draft.folders = vec![PathBuf::from("/home/ana/code/deck")];
+        typing(&mut app, "Integrar Gemini");
+        press(&mut app, KeyCode::Tab); // folder
+        press(&mut app, KeyCode::Tab); // account: auto -> 1 -> agy
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.agents.draft.as_ref().unwrap().account, Some(1));
+        press(&mut app, KeyCode::Tab); // model: gemini-4-neon -> gemini-4-carbon
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Tab); // effort: padrão -> low
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Enter);
+        let said = app.starting.take().unwrap().recv().unwrap().unwrap();
+        assert!(
+            said.starts_with("New")
+                && said.contains("provider: Agy")
+                && said.contains("\"gemini-4-carbon\"")
+                && said.contains("Some(\"low\")")
+                && said.contains("\"Integrar Gemini\""),
+            "{said}"
+        );
+        app.agents.draft = None;
+
+        // Enter on the agy session attaches with `agy --conversation <uuid>`.
+        app.picked = Some(Pick::Session(agy_dir.clone(), agy_session.id.clone()));
+        press(&mut app, KeyCode::Enter);
+        let wait = |app: &mut App, text: &str| {
+            let start = Instant::now();
+            let seen = |app: &App| app.embed.as_ref().map(|embed| embed.screen().contents());
+            while !seen(app).is_some_and(|seen| seen.contains(text))
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                app.pump();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                seen(app).unwrap_or_default().contains(text),
+                "expected {text:?} in {:?}",
+                seen(app)
+            );
+        };
+        wait(
+            &mut app,
+            "agy --conversation 3ab36954-4270-49ef-9908-d22b05c74c87",
+        );
+        assert_eq!(app.embed.as_ref().unwrap().provider, agy::Provider::Agy);
+        app.press(ctrl('z'));
+        press(&mut app, KeyCode::Esc);
+
+        // Enter on the agy account opens `agy agentview`.
+        app.picked = Some(Pick::Account(agy_dir.clone()));
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app, "agy agentview");
+        app.press(ctrl('z'));
+        press(&mut app, KeyCode::Esc);
+
+        // Ctrl+R renames the agy session via Session::Rename { provider: Agy }.
+        app.picked = Some(Pick::Session(agy_dir.clone(), agy_session.id.clone()));
+        app.press(ctrl('r'));
+        typing(&mut app, " v2");
+        press(&mut app, KeyCode::Enter);
+        let said = app.starting.take().unwrap().recv().unwrap().unwrap();
+        assert!(
+            said.starts_with("Rename")
+                && said.contains("provider: Agy")
+                && said.contains("Deck Agy v2"),
+            "{said}"
+        );
+
+        // Ctrl+X twice archives the agy session and buries it; X recovers it.
+        assert_eq!(app.press(ctrl('x')), Next::Draw);
+        let next = app.press(ctrl('x'));
+        assert!(matches!(
+            next,
+            Next::Stop(agents::Stop::AgyArchive { ref session, .. }) if session == &agy_session.id
+        ));
+        app.stopped(Ok("conversa 3ab36954 arquivada no agy".into()));
+        // Remove from live snapshot so X shows it as recoverable.
+        app.set(Snapshot::default());
+        press(&mut app, KeyCode::Char('X'));
+        assert!(app.killed.is_some());
+        press(&mut app, KeyCode::Enter);
+        let said = app.starting.take().unwrap().recv().unwrap().unwrap();
+        assert!(
+            said.starts_with("Recover")
+                && said.contains("provider: Agy")
+                && said.contains(&agy_session.id),
+            "{said}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_agy_conversations_parks_the_previous_one_instead_of_killing_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SPAWNS: AtomicUsize = AtomicUsize::new(0);
+        SPAWNS.store(0, Ordering::SeqCst);
+
+        let dir = scratch("agy-park");
+        let agy_dir = dir.join("antigravity-cli");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let mut app = open(&dir);
+        app.accounts = fleet::Account::of_sources(&[(agy_dir.clone(), agy::Provider::Agy)]);
+        let mut a = scan::Agent::made_up(
+            "aaaaaaaa-1111-2222-3333-444444444444",
+            "Conversa A",
+            Activity::Working,
+        );
+        a.provider = agy::Provider::Agy;
+        a.claude_dir = agy_dir.clone();
+        a.cwd = dir.clone();
+        let mut b = scan::Agent::made_up(
+            "bbbbbbbb-1111-2222-3333-444444444444",
+            "Conversa B",
+            Activity::Working,
+        );
+        b.provider = agy::Provider::Agy;
+        b.claude_dir = agy_dir.clone();
+        b.cwd = dir.clone();
+        app.set(Snapshot {
+            sessions: vec![a.clone(), b.clone()],
+            ..Snapshot::default()
+        });
+        app.attach = |provider, _args, id, name, dir, _cwd, size| {
+            SPAWNS.fetch_add(1, Ordering::SeqCst);
+            #[cfg(windows)]
+            let cmd = {
+                let mut c = portable_pty::CommandBuilder::new("cmd");
+                c.args(["/C", &format!("echo live-{id} & ping -n 30 127.0.0.1 >nul")]);
+                c
+            };
+            #[cfg(not(windows))]
+            let cmd = {
+                let mut c = portable_pty::CommandBuilder::new("sh");
+                c.args(["-c", &format!("echo live-{id}; sleep 30")]);
+                c
+            };
+            let mut embed = embed::Embed::spawn(cmd, id, name, size)?;
+            embed.provider = provider;
+            embed.dir = dir.to_path_buf();
+            Ok(embed)
+        };
+
+        press(&mut app, KeyCode::Char('1'));
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+        // Open A via Enter.
+        app.picked = Some(Pick::Session(agy_dir.clone(), a.id.clone()));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(SPAWNS.load(Ordering::SeqCst), 1);
+        assert_eq!(app.embed.as_ref().unwrap().id, a.id);
+
+        // Leave A (Ctrl+Z) and open B (Enter): A must be parked alive, NOT killed.
+        app.press(ctrl('z'));
+        app.picked = Some(Pick::Session(agy_dir.clone(), b.id.clone()));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(SPAWNS.load(Ordering::SeqCst), 2);
+        assert_eq!(app.embed.as_ref().unwrap().id, b.id);
+        assert!(
+            app.agy_embeds
+                .contains_key(&(agy_dir.clone(), a.id.clone())),
+            "conversation A should stay parked alive"
+        );
+
+        // Switch back to A: reuses the exact same live Embed (SPAWNS stays 2) and parks B.
+        app.press(ctrl('z'));
+        app.picked = Some(Pick::Session(agy_dir.clone(), a.id.clone()));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(SPAWNS.load(Ordering::SeqCst), 2, "must reuse parked A");
+        assert_eq!(app.embed.as_ref().unwrap().id, a.id);
+        assert!(
+            app.agy_embeds
+                .contains_key(&(agy_dir.clone(), b.id.clone())),
+            "conversation B should now be parked alive"
+        );
+
+        // Esc parks A in background instead of killing it.
+        app.press(ctrl('z'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.embed.is_none());
+        assert!(
+            app.agy_embeds
+                .contains_key(&(agy_dir.clone(), a.id.clone()))
+        );
+        assert!(
+            app.message
+                .as_deref()
+                .is_some_and(|m| m.contains("segundo plano")),
+            "{:?}",
+            app.message
+        );
+
+        // Ctrl+X twice on A stops/archives it and removes its parked embed.
+        assert_eq!(app.press(ctrl('x')), Next::Draw);
+        let next = app.press(ctrl('x'));
+        assert!(matches!(next, Next::Stop(agents::Stop::AgyArchive { .. })));
+        assert!(!app.agy_embeds.contains_key(&(agy_dir.clone(), a.id)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_backend_wraps_synchronized_update_hides_cursor_before_diff_and_moves_before_show() {
+        let mut terminal = Terminal::with_options(
+            SyncBackend::new(Vec::<u8>::new()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 4)),
+            },
+        )
+        .unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::text::Line::from("1 trabalhando"),
+                    Rect::new(0, 0, 20, 1),
+                );
+                frame.set_cursor_position((5, 2));
+            })
+            .unwrap();
+        let seq = String::from_utf8(std::mem::take(&mut terminal.backend_mut().out)).unwrap();
+        let begin = seq.find("\x1b[?2026h").expect("BeginSynchronizedUpdate");
+        let hide = seq.find("\x1b[?25l").expect("Hide before draw");
+        let move_cursor = seq.find("\x1b[3;6H").expect("MoveTo(5, 2)");
+        let show = seq.find("\x1b[?25h").expect("Show after MoveTo");
+        let end = seq.find("\x1b[?2026l").expect("EndSynchronizedUpdate");
+        assert!(
+            begin < hide && hide < move_cursor && move_cursor < show && show < end,
+            "unexpected frame order: {seq:?}"
+        );
+        if let Some(text) = seq.find("1 trabalhando") {
+            assert!(
+                hide < text && text < move_cursor,
+                "diff outside hide/move: {seq:?}"
+            );
+        }
+
+        // Without cursor requested, Show is never emitted.
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::text::Line::from("2 trabalhando"),
+                    Rect::new(0, 0, 20, 1),
+                );
+            })
+            .unwrap();
+        let seq2 = String::from_utf8(std::mem::take(&mut terminal.backend_mut().out)).unwrap();
+        assert!(seq2.starts_with("\x1b[?2026h\x1b[?25l"), "{seq2:?}");
+        assert!(!seq2.contains("\x1b[?25h"), "unexpected Show: {seq2:?}");
+        assert!(seq2.ends_with("\x1b[?2026l"), "{seq2:?}");
+
+        // Identical frame with unchanged cursor emits zero bytes (no needless redraw/blink reset).
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::text::Line::from("2 trabalhando"),
+                    Rect::new(0, 0, 20, 1),
+                );
+            })
+            .unwrap();
+        assert!(terminal.backend().out.is_empty());
+    }
+
+    #[test]
+    fn altgr_composed_characters_work_in_deck_fields_and_preserve_real_shortcuts() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let dir = scratch("altgr-input");
+        let mut app = open(&dir);
+        fleet(&mut app);
+        press(&mut app, KeyCode::Char('1'));
+        // Open new-session prompt and type accented characters using Windows AltGr modifiers.
+        press(&mut app, KeyCode::Char(' '));
+        app.press(KeyEvent::new(KeyCode::Char('é'), altgr));
+        app.press(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.press(KeyEvent::new(KeyCode::Char('ç'), altgr));
+        app.press(KeyEvent::new(
+            KeyCode::Char('É'),
+            altgr | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(
+            app.agents.draft.as_ref().unwrap().prompt.text,
+            "é çÉ",
+            "AltGr composed characters must insert into deck's text fields"
+        );
+        // Real Ctrl+A / Alt+B shortcuts still keep their modifiers intact.
+        let ctrl_a = normalize_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(ctrl_a.modifiers, KeyModifiers::CONTROL);
+        let alt_b = normalize_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(alt_b.modifiers, KeyModifiers::ALT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_paste_coalescer_merges_multiline_bursts_brackets_and_unicode_releases() {
+        let press_ev =
+            |code, mods| Event::Key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Press));
+        let release_ev =
+            |code, mods| Event::Key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Release));
+        let none = KeyModifiers::NONE;
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        // 1. Single keypress stays an ordinary Event::Key.
+        let mut c = InputCoalescer::default();
+        let ev = c
+            .coalesce(press_ev(KeyCode::Char('a'), none), true, |_| Ok(None))
+            .unwrap();
+        assert_eq!(ev, press_ev(KeyCode::Char('a'), none));
+
+        // 2. Multiline Windows Terminal paste (Press+Release pairs with Enter, AltGr chars, and a
+        //    synthetic VK_MENU Release for `á`) coalesces into a single Event::Paste without losing
+        //    a trailing non-paste event.
+        let mut queue = VecDeque::from([
+            release_ev(KeyCode::Char('o'), none),
+            press_ev(KeyCode::Char('i'), none),
+            release_ev(KeyCode::Char('i'), none),
+            press_ev(KeyCode::Enter, none),
+            release_ev(KeyCode::Enter, none),
+            press_ev(KeyCode::Char('\n'), none),
+            release_ev(KeyCode::Char('\n'), none),
+            press_ev(KeyCode::Char('ç'), altgr),
+            release_ev(KeyCode::Char('ç'), altgr),
+            release_ev(KeyCode::Char('á'), none), // VK_MENU synthetic Unicode char
+            press_ev(KeyCode::Enter, none),
+            release_ev(KeyCode::Enter, none),
+            Event::Resize(120, 40),
+        ]);
+        let ev = c
+            .coalesce(press_ev(KeyCode::Char('o'), none), true, |_| {
+                Ok(queue.pop_front())
+            })
+            .unwrap();
+        assert_eq!(ev, Event::Paste("oi\nçá\n".into()));
+        assert_eq!(c.pop_pending(), Some(Event::Resize(120, 40)));
+
+        // 3. Literal `ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~` key sequence strips markers into Event::Paste.
+        let mut lit = VecDeque::from([
+            press_ev(KeyCode::Char('['), none),
+            press_ev(KeyCode::Char('2'), none),
+            press_ev(KeyCode::Char('0'), none),
+            press_ev(KeyCode::Char('0'), none),
+            press_ev(KeyCode::Char('~'), none),
+            press_ev(KeyCode::Char('x'), none),
+            press_ev(KeyCode::Enter, none),
+            press_ev(KeyCode::Char('y'), none),
+            press_ev(KeyCode::Esc, none),
+            press_ev(KeyCode::Char('['), none),
+            press_ev(KeyCode::Char('2'), none),
+            press_ev(KeyCode::Char('0'), none),
+            press_ev(KeyCode::Char('1'), none),
+            press_ev(KeyCode::Char('~'), none),
+        ]);
+        let ev = c
+            .coalesce(press_ev(KeyCode::Esc, none), true, |_| Ok(lit.pop_front()))
+            .unwrap();
+        assert_eq!(ev, Event::Paste("x\ny".into()));
+
+        // 4. Two-key human roll (`y` + `Enter` pressed before any Release) stays two Key events so
+        //    fast typing + Enter still submits!
+        let mut roll = VecDeque::from([press_ev(KeyCode::Enter, none)]);
+        let ev = c
+            .coalesce(press_ev(KeyCode::Char('y'), none), true, |_| {
+                Ok(roll.pop_front())
+            })
+            .unwrap();
+        assert_eq!(ev, press_ev(KeyCode::Char('y'), none));
+        assert_eq!(c.pop_pending(), Some(press_ev(KeyCode::Enter, none)));
+
+        // 5. Pasting a single accented char via VK_MENU Release promotes cleanly to Press.
+        let ev = c
+            .coalesce(release_ev(KeyCode::Char('é'), none), true, |_| Ok(None))
+            .unwrap();
+        assert_eq!(ev, press_ev(KeyCode::Char('é'), none));
     }
 }

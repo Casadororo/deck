@@ -1,14 +1,17 @@
 //! Reads what runs on this computer: Claude Code sessions and background jobs (`<claude
-//! dir>/sessions`, `<claude dir>/jobs`), and, in their transcripts, the pull requests each worked
-//! on.
+//! dir>/sessions`, `<claude dir>/jobs`), Antigravity (`agy` / Gemini) conversations
+//! (`<agy dir>/daemon`, `<agy dir>/conversations`, `<agy dir>/brain`), and, in their transcripts,
+//! the pull requests each worked on.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+
+use crate::agy::Provider;
 
 /// A shell left running for longer than this, its session's turn over, is worth a look.
 const LONG_SHELL: u64 = 30 * 60;
@@ -28,7 +31,10 @@ pub enum Activity {
 
 #[derive(Clone, Debug)]
 pub struct Agent {
-    /// What `claude attach` takes: the job id of a background session.
+    /// Which CLI owns this session: Claude Code or Antigravity (`agy`).
+    pub provider: Provider,
+    /// What `claude attach` takes (the job id of a Claude background session), or the
+    /// conversation UUID of an `agy` session.
     pub id: String,
     pub name: String,
     pub claude_dir: PathBuf,
@@ -91,6 +97,7 @@ impl Agent {
     /// A background agent made up for tests, with nothing read from the disk.
     pub fn made_up(id: &str, name: &str, activity: Activity) -> Self {
         Self {
+            provider: Provider::Claude,
             id: id.into(),
             name: name.into(),
             claude_dir: PathBuf::from("/home/ana/.claude"),
@@ -123,8 +130,12 @@ fn respawn_flag(job: &Value, flag: &str) -> Option<String> {
 }
 
 pub struct Scanner {
-    dirs: Vec<PathBuf>,
+    sources: Vec<(PathBuf, Provider)>,
     tails: HashMap<PathBuf, Tail>,
+    agy_tails: HashMap<PathBuf, crate::agy::TranscriptTail>,
+    agy_turns: HashMap<PathBuf, (u64, crate::agy::AgyTurn)>,
+    agy_histories: HashMap<PathBuf, crate::agy::HistoryCache>,
+    agy_parents: HashMap<PathBuf, Option<String>>,
     transcripts: HashMap<String, Option<PathBuf>>,
     /// Each transcript's length when last read, and its last turn then.
     turns: HashMap<PathBuf, (u64, Turn)>,
@@ -136,10 +147,23 @@ pub struct Scanner {
 }
 
 impl Scanner {
+    #[cfg(test)]
     pub fn new(dirs: Vec<PathBuf>) -> Self {
+        Self::with_sources(
+            dirs.into_iter()
+                .map(|dir| (dir, Provider::Claude))
+                .collect(),
+        )
+    }
+
+    pub fn with_sources(sources: Vec<(PathBuf, Provider)>) -> Self {
         Self {
-            dirs,
+            sources,
             tails: HashMap::new(),
+            agy_tails: HashMap::new(),
+            agy_turns: HashMap::new(),
+            agy_histories: HashMap::new(),
+            agy_parents: HashMap::new(),
             transcripts: HashMap::new(),
             turns: HashMap::new(),
             spent: HashMap::new(),
@@ -153,35 +177,75 @@ impl Scanner {
         let now = now();
         let system = crate::agents::processes();
         let mut sessions = Vec::new();
-        for dir in self.dirs.clone() {
-            sessions.extend(self.read_agents(&dir, &system, true));
+        for (dir, provider) in self.sources.clone() {
+            match provider {
+                Provider::Claude => sessions.extend(self.read_agents(&dir, &system, true)),
+                Provider::Agy => sessions.extend(self.read_agy(&dir, &system, true, now)),
+            }
         }
         // The fleet shows every session its account lists.
         sessions.retain(|agent| agent.listed);
-        for path in sessions.iter().filter_map(|agent| agent.transcript.clone()) {
-            self.tails.entry(path.clone()).or_default().read(&path);
+        for agent in &sessions {
+            let Some(path) = agent.transcript.clone() else {
+                continue;
+            };
+            match agent.provider {
+                Provider::Claude => self.tails.entry(path.clone()).or_default().read(&path),
+                Provider::Agy => self.agy_tails.entry(path.clone()).or_default().read(&path),
+            }
         }
         // The pull requests each worked on, said by its transcript, not by Claude Code: it links a
         // session to the PR of the branch of the folder the session opened in, whichever branch
         // the push went to, and to one PR at a time.
-        let pushes: Vec<(String, String, u64)> = (sessions.iter())
-            .filter_map(|agent| self.tails.get(agent.transcript.as_ref()?))
-            .flat_map(|tail| tail.pushes.iter().cloned())
+        let pushes: Vec<(String, String, u64)> = sessions
+            .iter()
+            .flat_map(|agent| {
+                let Some(path) = agent.transcript.as_ref() else {
+                    return Vec::new();
+                };
+                match agent.provider {
+                    Provider::Claude => self
+                        .tails
+                        .get(path)
+                        .map(|tail| tail.pushes.clone())
+                        .unwrap_or_default(),
+                    Provider::Agy => self
+                        .agy_tails
+                        .get(path)
+                        .map(|tail| tail.pushes.clone())
+                        .unwrap_or_default(),
+                }
+            })
             .collect();
         if let Some(heads) = &mut self.heads {
             heads.update(&pushes, now);
         }
         for agent in &mut sessions {
-            if let Some(tail) = agent
-                .transcript
-                .as_ref()
-                .and_then(|path| self.tails.get(path))
-            {
-                agent.prs = tail.worked(self.heads.as_ref());
+            let Some(path) = agent.transcript.as_ref() else {
+                continue;
+            };
+            match agent.provider {
+                Provider::Claude => {
+                    if let Some(tail) = self.tails.get(path) {
+                        agent.prs = tail.worked(self.heads.as_ref());
+                    }
+                }
+                Provider::Agy => {
+                    if let Some(tail) = self.agy_tails.get(path) {
+                        agent.prs = tail.worked(self.heads.as_ref());
+                        let total = tail.output_tokens.saturating_add(agent.subagents);
+                        if total > 0 {
+                            agent.tokens = Some(total);
+                        }
+                    }
+                }
             }
         }
         let mut prs = HashMap::new();
-        for dir in &self.dirs {
+        for (dir, provider) in &self.sources {
+            if *provider != Provider::Claude {
+                continue;
+            }
             let Some(Value::Object(cache)) = read_json(&dir.join("gh-pr-status-cache.json")) else {
                 continue;
             };
@@ -209,17 +273,207 @@ impl Scanner {
     /// first time, which takes most of a second, and so do the subagents' tokens: their
     /// transcripts, read whole too, took 600 ms of a glance of 105 sessions.
     pub fn glance(&mut self) -> Snapshot {
+        let now = now();
         let system = crate::agents::processes();
         let mut sessions = Vec::new();
-        for dir in self.dirs.clone() {
-            sessions.extend(self.read_agents(&dir, &system, false));
+        for (dir, provider) in self.sources.clone() {
+            match provider {
+                Provider::Claude => sessions.extend(self.read_agents(&dir, &system, false)),
+                Provider::Agy => sessions.extend(self.read_agy(&dir, &system, false, now)),
+            }
         }
         sessions.retain(|agent| agent.listed);
         Snapshot {
-            now: now(),
+            now,
             sessions,
             ..Snapshot::default()
         }
+    }
+
+    /// Reads Antigravity (`agy`) conversations from live daemons (`daemon/*.json` +
+    /// `ConversationService/ListConversations`) merged with disk state (`conversations/*.db`,
+    /// `annotations/*.pbtxt`, `history.jsonl`, `brain/<id>/.system_generated/logs/transcript.jsonl`).
+    fn read_agy(
+        &mut self,
+        dir: &Path,
+        system: &sysinfo::System,
+        full: bool,
+        now: u64,
+    ) -> Vec<Agent> {
+        let history_path = dir.join("history.jsonl");
+        let history = self.agy_histories.entry(dir.to_path_buf()).or_default();
+        history.read(&history_path);
+        let history_entries = history.entries.clone();
+        let fallback_cwd = crate::agy::default_workspace(dir).unwrap_or_default();
+
+        let timeout = if full {
+            Duration::from_millis(800)
+        } else {
+            Duration::from_millis(300)
+        };
+        let live = crate::agy::list_conversations(dir, system, timeout);
+        let ids = crate::agy::conversation_ids(dir, &live);
+
+        // Identify subagent conversations so they are excluded from the top-level list and their
+        // output tokens roll up into their parent conversation.
+        let mut subagents_of: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut child_ids: HashSet<String> = HashSet::new();
+        for id in &ids {
+            let Some(transcript) = crate::agy::transcript_path(dir, id) else {
+                continue;
+            };
+            let parent = self
+                .agy_parents
+                .entry(transcript.clone())
+                .or_insert_with(|| crate::agy::subagent_parent(&transcript))
+                .clone();
+            if let Some(parent_id) = parent {
+                child_ids.insert(id.clone());
+                subagents_of.entry(parent_id).or_default().push(transcript);
+            }
+        }
+
+        let mut agents = Vec::new();
+        for id in ids {
+            if child_ids.contains(&id) {
+                continue;
+            }
+            let live_conv = live.get(&id);
+            let annotation =
+                crate::agy::read_annotation(&dir.join("annotations").join(format!("{id}.pbtxt")));
+            if annotation.archived || live_conv.is_some_and(|conv| conv.archived) {
+                continue;
+            }
+            let hist = history_entries.get(&id);
+            let transcript = crate::agy::transcript_path(dir, &id);
+            // Skip empty conversation shells that have no transcript, title, summary, or prompt
+            // history yet (comparable to Claude Code's warm spare sessions).
+            if transcript.is_none()
+                && annotation.title.is_none()
+                && live_conv
+                    .and_then(|c| c.title.as_ref().or(c.summary.as_ref()))
+                    .is_none()
+                && hist.is_none()
+            {
+                continue;
+            }
+            let turn = self.agy_last_turn(transcript.as_deref());
+            let db_path = dir.join("conversations").join(format!("{id}.db"));
+            let wal_open = dir
+                .join("conversations")
+                .join(format!("{id}.db-wal"))
+                .is_file();
+            let db_mtime = fs::metadata(&db_path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let updated = turn
+                .at
+                .or_else(|| live_conv.and_then(|c| c.updated))
+                .or_else(|| hist.map(|h| h.last_ts).filter(|&ts| ts > 0))
+                .unwrap_or(db_mtime);
+            let started = live_conv
+                .and_then(|c| c.created)
+                .or_else(|| hist.map(|h| h.first_ts).filter(|&ts| ts > 0))
+                .unwrap_or(updated);
+            let name = live_conv
+                .and_then(|c| c.title.clone())
+                .or(annotation.title)
+                .or_else(|| {
+                    live_conv
+                        .and_then(|c| c.summary.as_deref())
+                        .map(short_title)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    hist.map(|h| short_title(&h.first_prompt))
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| id.chars().take(8).collect());
+            let detail = turn
+                .detail
+                .clone()
+                .or_else(|| {
+                    hist.map(|h| h.last_prompt.clone())
+                        .filter(|s| !s.is_empty() && *s != name)
+                })
+                .or_else(|| {
+                    live_conv
+                        .and_then(|c| c.summary.clone())
+                        .filter(|s| *s != name)
+                });
+            let cwd = hist
+                .map(|h| h.workspace.clone())
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| fallback_cwd.clone());
+            let activity = crate::agy::activity(live_conv, wal_open, &turn, now, LONG_SHELL);
+            let process = live_conv
+                .filter(|c| c.run_state == "RUN_STATE_RUNNING")
+                .and_then(|c| crate::agents::identity_for(system, c.pid, Provider::Agy));
+            let subagents = if full {
+                subagents_of
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .map(|path| {
+                        let tail = self.agy_tails.entry(path.clone()).or_default();
+                        tail.read(path);
+                        tail.output_tokens
+                    })
+                    .sum()
+            } else {
+                0
+            };
+            agents.push(Agent {
+                provider: Provider::Agy,
+                id: id.clone(),
+                name,
+                claude_dir: dir.to_path_buf(),
+                cwd,
+                background: true,
+                process,
+                activity,
+                detail,
+                needs: turn.needs,
+                prs: Vec::new(),
+                updated,
+                started,
+                listed: true,
+                model: turn.model,
+                effort: turn.effort,
+                tokens: None,
+                subagents,
+                limited: turn.limited,
+                session: id,
+                transcript,
+            });
+        }
+        agents
+    }
+
+    /// The `agy` session's last turn, read again only when its transcript grows.
+    fn agy_last_turn(&mut self, transcript: Option<&Path>) -> crate::agy::AgyTurn {
+        let Some(transcript) = transcript else {
+            return crate::agy::AgyTurn::default();
+        };
+        let Ok(len) = fs::metadata(transcript).map(|meta| meta.len()) else {
+            return crate::agy::AgyTurn::default();
+        };
+        if let Some((_, turn)) = self
+            .agy_turns
+            .get(transcript)
+            .filter(|(read, _)| *read == len)
+        {
+            return turn.clone();
+        }
+        let turn = end(transcript)
+            .map(|end| crate::agy::AgyTurn::of(&end))
+            .unwrap_or_default();
+        self.agy_turns
+            .insert(transcript.to_path_buf(), (len, turn.clone()));
+        turn
     }
 
     /// `subagents`: whether to read the subagents' transcripts, for their tokens.
@@ -312,6 +566,7 @@ impl Scanner {
                 0
             };
             agents.push(Agent {
+                provider: Provider::Claude,
                 name: session
                     .and_then(|session| text(session, "name"))
                     .or_else(|| text(&job, "name"))
@@ -365,6 +620,7 @@ impl Scanner {
             );
             let turn = self.last_turn(transcript.as_deref());
             agents.push(Agent {
+                provider: Provider::Claude,
                 id: session_id.chars().take(8).collect(),
                 name: text(session, "name").unwrap_or_else(|| "sessão interativa".into()),
                 claude_dir: dir.to_path_buf(),
@@ -499,7 +755,7 @@ struct Tail {
 
 /// The whole lines a file grew by since `offset`, which moves past them: a line still being
 /// written waits for the next scan.
-fn grown(path: &Path, offset: &mut u64) -> Vec<u8> {
+pub(crate) fn grown(path: &Path, offset: &mut u64) -> Vec<u8> {
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
@@ -611,44 +867,83 @@ impl Tail {
 
     /// What a command did to pull requests: the ones gh wrote to, and the branches pushed.
     fn bash(&mut self, at: u64, command: &str, text: &str) {
-        if gh_writes(command) {
-            for link in written(text) {
-                if !self.written.iter().any(|(known, _)| *known == link) {
-                    self.written.push((link, at));
-                }
-            }
-        }
-        for (repo, branch) in pushed(text) {
-            if !(self.pushes.iter()).any(|(r, b, _)| *r == repo && *b == branch) {
-                self.pushes.push((repo, branch, at));
-            }
-        }
+        record_command_prs(at, command, text, &mut self.written, &mut self.pushes);
     }
 
     /// The pull requests the session worked on, in the order it first did: the ones gh wrote to,
     /// and the ones GitHub said got its pushes.
     fn worked(&self, heads: Option<&crate::moves::Heads>) -> Vec<String> {
-        let mut work: Vec<(u64, &String)> = (self.written.iter())
-            .map(|(link, at)| (*at, link))
-            .collect();
-        for (repo, branch, at) in &self.pushes {
-            let key = (repo.clone(), branch.clone());
-            work.extend(
-                heads
-                    .into_iter()
-                    .flat_map(|heads| heads.prs(&key, *at))
-                    .map(|link| (*at, link)),
-            );
-        }
-        work.sort_by_key(|(at, _)| *at);
-        let mut links: Vec<String> = Vec::new();
-        for (_, link) in work {
-            if !links.contains(link) {
-                links.push(link.clone());
+        worked_prs(&self.written, &self.pushes, heads)
+    }
+}
+
+pub(crate) fn record_command_prs(
+    at: u64,
+    command: &str,
+    text: &str,
+    written_out: &mut Vec<(String, u64)>,
+    pushes_out: &mut Vec<(String, String, u64)>,
+) {
+    if gh_writes(command) {
+        for link in written(text) {
+            if !written_out.iter().any(|(known, _)| *known == link) {
+                written_out.push((link, at));
             }
         }
-        links
     }
+    for (repo, branch) in pushed(text) {
+        if !pushes_out
+            .iter()
+            .any(|(r, b, _)| *r == repo && *b == branch)
+        {
+            pushes_out.push((repo, branch, at));
+        }
+    }
+}
+
+pub(crate) fn worked_prs(
+    written_prs: &[(String, u64)],
+    pushes: &[(String, String, u64)],
+    heads: Option<&crate::moves::Heads>,
+) -> Vec<String> {
+    let mut work: Vec<(u64, &String)> = written_prs.iter().map(|(link, at)| (*at, link)).collect();
+    for (repo, branch, at) in pushes {
+        let key = (repo.clone(), branch.clone());
+        work.extend(
+            heads
+                .into_iter()
+                .flat_map(|heads| heads.prs(&key, *at))
+                .map(|link| (*at, link)),
+        );
+    }
+    work.sort_by_key(|(at, _)| *at);
+    let mut links: Vec<String> = Vec::new();
+    for (_, link) in work {
+        if !links.contains(link) {
+            links.push(link.clone());
+        }
+    }
+    links
+}
+
+/// First ~56 characters of a prompt, trimmed at a word boundary, as a fallback title for an
+/// untitled `agy` conversation.
+fn short_title(text: &str) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (count, c) in cleaned.chars().enumerate() {
+        if count >= 56 {
+            if let Some(space) = out.rfind(' ')
+                && space >= 24
+            {
+                out.truncate(space);
+            }
+            out.push('…');
+            return out;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Pull request links in a text, once each: `https://github.com/<owner>/<repo>/pull/<n>`.
@@ -831,18 +1126,36 @@ fn shell(activity: Activity, session: Option<&Value>, now: u64) -> Activity {
     }
 }
 
-/// The machine's offset from UTC, in seconds: what `date +%z` says, read once.
+/// The machine's offset from UTC, in seconds: what `date +%z` says on Unix, or
+/// `[TimeZoneInfo]::Local` on Windows, read once.
 pub fn local_offset() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| {
-        let out = std::process::Command::new("date").arg("+%z").output();
-        let text = out.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
-        let text = text.unwrap_or_default();
-        let sign = if text.starts_with('-') { -1 } else { 1 };
-        let digits = text.trim_start_matches(['+', '-']);
-        let hours: i64 = digits.get(..2).and_then(|h| h.parse().ok()).unwrap_or(0);
-        let minutes: i64 = digits.get(2..4).and_then(|m| m.parse().ok()).unwrap_or(0);
-        sign * (hours * 3600 + minutes * 60)
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[int][TimeZoneInfo]::Local.GetUtcOffset((Get-Date)).TotalSeconds",
+                ])
+                .output();
+            out.ok()
+                .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
+                .unwrap_or(0)
+        }
+        #[cfg(not(windows))]
+        {
+            let out = std::process::Command::new("date").arg("+%z").output();
+            let text = out.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+            let text = text.unwrap_or_default();
+            let sign = if text.starts_with('-') { -1 } else { 1 };
+            let digits = text.trim_start_matches(['+', '-']);
+            let hours: i64 = digits.get(..2).and_then(|h| h.parse().ok()).unwrap_or(0);
+            let minutes: i64 = digits.get(2..4).and_then(|m| m.parse().ok()).unwrap_or(0);
+            sign * (hours * 3600 + minutes * 60)
+        }
     })
 }
 
@@ -1431,5 +1744,195 @@ mod tests {
                 "https://github.com/org/app/pull/7"
             ]
         );
+    }
+
+    #[test]
+    fn scans_agy_conversations_from_daemon_and_disk_with_subagents_and_prs() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let dir = scratch("agy-scan");
+        let work_id = "11111111-2222-3333-4444-555555555555";
+        let wait_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let arch_id = "99999999-8888-7777-6666-555555555555";
+        let sub_id = "sub00000-1111-2222-3333-444444444444";
+
+        for sub in ["daemon", "annotations", "conversations"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for id in [work_id, wait_id, arch_id, sub_id] {
+            fs::create_dir_all(dir.join("brain").join(id).join(".system_generated/logs")).unwrap();
+            fs::write(dir.join("conversations").join(format!("{id}.db")), b"").unwrap();
+        }
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({"trustedWorkspaces": ["/home/ana/code/fallback"]}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("annotations").join(format!("{arch_id}.pbtxt")),
+            "title:\"Antiga\" archived:true\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("annotations").join(format!("{wait_id}.pbtxt")),
+            "title:\"Revisão Gemini\"\n",
+        )
+        .unwrap();
+        let hist = [
+            serde_json::json!({
+                "display": "Implementar agy",
+                "timestamp": (now() - 60) * 1000,
+                "workspace": "/home/ana/code/deck",
+                "conversationId": work_id
+            }),
+            serde_json::json!({
+                "display": "Revisar arquitetura",
+                "timestamp": (now() - 120) * 1000,
+                "workspace": "/home/ana/code/portal",
+                "conversationId": wait_id
+            }),
+        ];
+        fs::write(
+            dir.join("history.jsonl"),
+            hist.iter().map(|h| format!("{h}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let work_lines = [
+            serde_json::json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "created_at": iso(now() - 60), "content": "Abre PR"
+            }),
+            serde_json::json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": iso(now() - 30),
+                "model": "gemini-4-neon-xhigh", "output_tokens": 800,
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {"CommandLine": "\"gh pr create --fill\"", "toolSummary": "\"Open PR\""}
+                }]
+            }),
+            serde_json::json!({
+                "step_index": 2, "source": "MODEL", "type": "GENERIC",
+                "status": "DONE", "created_at": iso(now() - 20),
+                "content": "Command exited with code 0.\n\nCommand output:\nhttps://github.com/acme/deck/pull/8\n"
+            }),
+        ];
+        fs::write(
+            dir.join("brain")
+                .join(work_id)
+                .join(".system_generated/logs/transcript.jsonl"),
+            work_lines
+                .iter()
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let sub_lines = [
+            serde_json::json!({
+                "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "status": "DONE", "created_at": iso(now() - 25),
+                "content": format!("[Message] sender={work_id} priority=HIGH")
+            }),
+            serde_json::json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": iso(now() - 22),
+                "model": "gemini-4-hydrogen-high", "output_tokens": 1200
+            }),
+        ];
+        fs::write(
+            dir.join("brain")
+                .join(sub_id)
+                .join(".system_generated/logs/transcript.jsonl"),
+            sub_lines
+                .iter()
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let wait_lines = [serde_json::json!({
+            "step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": iso(now() - 10),
+            "model": "gemini-4-carbon-high", "output_tokens": 300,
+            "tool_calls": [{
+                "name": "ask_question",
+                "args": {"questions": "[{\"question\":\"Posso prosseguir?\"}]"}
+            }]
+        })];
+        fs::write(
+            dir.join("brain")
+                .join(wait_id)
+                .join(".system_generated/logs/transcript.jsonl"),
+            wait_lines
+                .iter()
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let work_created = iso(now() - 60);
+        let work_updated = iso(now() - 5);
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let body = serde_json::json!({
+                "conversations": [
+                    {
+                        "id": work_id,
+                        "metadata": {"createTime": work_created},
+                        "annotations": {"title": "Integrar agy no deck"},
+                        "state": {"summary": "Implementar agy", "runState": "RUN_STATE_RUNNING", "updateTime": work_updated}
+                    }
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        });
+        fs::write(
+            dir.join("daemon").join(format!("cli_{port}.json")),
+            serde_json::json!({
+                "pid": std::process::id(),
+                "httpPort": port,
+                "csrfToken": "tok-scan"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut scanner = Scanner::with_sources(vec![(dir.clone(), Provider::Agy)]);
+        let snap = scanner.scan();
+        server.join().unwrap();
+
+        let ids: Vec<&str> = snap.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, [work_id, wait_id], "archived and subagent excluded");
+
+        let work = snap.sessions.iter().find(|s| s.id == work_id).unwrap();
+        assert_eq!(work.provider, Provider::Agy);
+        assert_eq!(work.name, "Integrar agy no deck");
+        assert_eq!(work.activity, Activity::Working);
+        assert_eq!(work.cwd, PathBuf::from("/home/ana/code/deck"));
+        assert_eq!(work.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(work.effort.as_deref(), Some("xhigh"));
+        assert_eq!((work.tokens, work.subagents), (Some(2000), 1200));
+        assert_eq!(work.prs, ["https://github.com/acme/deck/pull/8"]);
+
+        let wait = snap.sessions.iter().find(|s| s.id == wait_id).unwrap();
+        assert_eq!(wait.name, "Revisão Gemini");
+        assert_eq!(wait.activity, Activity::Waiting);
+        assert_eq!(wait.needs.as_deref(), Some("Posso prosseguir?"));
+        assert_eq!(wait.model.as_deref(), Some("gemini-4-carbon"));
+        assert_eq!(wait.effort.as_deref(), Some("high"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

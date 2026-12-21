@@ -153,7 +153,7 @@ pub fn fixed(tab: Tab) -> &'static [(&'static str, &'static str)] {
             ("↑↓ jk", "mover; g e G vão ao início e ao fim"),
             (
                 "⏎",
-                "abre a sessão, na conta dela; numa conta, o claude agents",
+                "abre a sessão, na conta dela; numa conta, o claude agents ou agy agentview",
             ),
             (
                 "Esc",
