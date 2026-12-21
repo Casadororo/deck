@@ -68,6 +68,7 @@ Uso: deck [--claude-dir <pasta>]... [--agy-dir <pasta>]... [--theme <nome>] [--l
 
   --claude-dir <pasta>  lê só esta pasta do Claude Code (repetível); sem nenhuma opção de
                         pasta, lê $CLAUDE_CONFIG_DIR, ~/.claude, ~/.claude-* e o agy
+                        (o Ctrl+D tira o agy)
   --agy-dir <pasta>     lê esta pasta do Antigravity CLI / Gemini (repetível; sinônimo:
                         --gemini-dir); sem ela, lê $ANTIGRAVITY_APP_DATA_DIR e
                         ~/.gemini/antigravity-cli*
@@ -959,6 +960,14 @@ impl App {
                 },
                 A::AutoUpdate,
             ),
+            (
+                if self.saved.agy() {
+                    "Tirar o agy (Gemini) do deck: só as contas do Claude Code".into()
+                } else {
+                    "Mostrar o agy (Gemini) no deck".into()
+                },
+                A::Agy,
+            ),
             ("Trocar o tema de cores".into(), A::Theme),
             ("Atualizar as sessões agora".to_string(), A::Refresh),
             ("Ver as teclas (ajuda)".into(), A::Help),
@@ -1019,6 +1028,18 @@ impl App {
                 "ligado para o deck do deck update; este, compilado de um clone, fica como está"
                     .into()
             }
+        });
+    }
+
+    /// Takes `agy` out of deck or brings it back, saved: deck finds its folders as it opens.
+    // ponytail: from the next deck on; the scan's thread and the usage's would have to take new
+    // folders for it to work at once.
+    fn toggle_agy(&mut self) {
+        let on = !self.saved.agy();
+        self.message = Some(match self.saved.save_agy(on) {
+            Err(error) => error,
+            Ok(()) if on => "o agy volta ao deck: reabra o deck para ver".into(),
+            Ok(()) => "o agy sai do deck: reabra o deck para valer".into(),
         });
     }
 
@@ -2507,6 +2528,7 @@ impl App {
             A::Rename => self.message = self.ask_rename(),
             A::Tabs => self.open_tabs(),
             A::AutoUpdate => self.toggle_auto_update(),
+            A::Agy => self.toggle_agy(),
         }
         Next::Draw
     }
@@ -3663,12 +3685,21 @@ fn main() -> io::Result<()> {
         }
     }
 
+    let saved = Saved { dir: saved::dir() };
     let sources: Vec<(PathBuf, agy::Provider)> =
         if claude_explicit.is_empty() && agy_explicit.is_empty() {
             claude_dirs()
                 .into_iter()
                 .map(|dir| (dir, agy::Provider::Claude))
-                .chain(agy::dirs().into_iter().map(|dir| (dir, agy::Provider::Agy)))
+                .chain(
+                    // Off, only an `--agy-dir` brings it.
+                    saved
+                        .agy()
+                        .then(agy::dirs)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|dir| (dir, agy::Provider::Agy)),
+                )
                 .collect()
         } else {
             claude_explicit
@@ -3681,7 +3712,7 @@ fn main() -> io::Result<()> {
                 )
                 .collect()
         };
-    let mut app = App::new(Saved { dir: saved::dir() }, chosen);
+    let mut app = App::new(saved, chosen);
     app.accounts = fleet::Account::of_sources(&sources);
     app.agents.together = app
         .saved
@@ -4678,6 +4709,26 @@ mod tests {
             dir: Some(dir.to_owned()),
         };
         App::new(saved, None)
+    }
+
+    #[test]
+    fn ctrl_d_takes_agy_out_of_deck_and_brings_it_back() {
+        let dir = scratch("toggle-agy");
+        for (said, on, answer) in [
+            ("Tirar o agy", false, "o agy sai do deck"),
+            ("Mostrar o agy", true, "o agy volta ao deck"),
+        ] {
+            let mut app = open(&dir);
+            app.press(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+            for c in said.chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            assert!(screen(&app, (118, 30)).contains(said));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.saved.agy(), on);
+            assert!(app.message.unwrap().starts_with(answer));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

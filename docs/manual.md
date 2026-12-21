@@ -438,11 +438,11 @@ Como no Obsidian, três teclas levam a tudo, com a barra ao lado da lista ou sem
   apertar em seguida ([teclas](#teclas)).
 - **`Ctrl+D` lista os comandos do deck**, os mesmos em qualquer aba: as configurações, voltar à
   sessão aberta ou fechá-la, ir para outra aba, as abas, a busca, o Claude Code ao lado da lista e
-  os detalhes (na aba agents), atualizar o deck sozinho, o tema, atualizar as sessões, a ajuda e
-  sair. Filtra, faz e dá tecla como o `Ctrl+P`. Com uma das listas aberta, a tecla da outra a
-  troca por ela, e o rodapé diz qual é.
+  os detalhes (na aba agents), atualizar o deck sozinho, o `agy` no deck, o tema, atualizar as
+  sessões, a ajuda e sair. Filtra, faz e dá tecla como o `Ctrl+P`. Com uma das listas aberta, a
+  tecla da outra a troca por ela, e o rodapé diz qual é.
 
-![O Ctrl+D aberto na aba agents: Comandos do deck, com as configurações, ir para a aba vitals, as abas, buscar sessões pelo nome ou pela PR, mostrar o Claude Code ao lado da lista, mostrar o painel de detalhes, não atualizar o deck sozinho, trocar o tema, atualizar as sessões, a ajuda e sair, cada um com a tecla dele à direita, e no rodapé Ctrl+P os da aba](deck-commands.png)
+![O Ctrl+D aberto na aba agents: Comandos do deck, com as configurações, ir para a aba vitals, as abas, buscar sessões pelo nome ou pela PR, mostrar o Claude Code ao lado da lista, mostrar o painel de detalhes, não atualizar o deck sozinho, tirar o agy (Gemini) do deck, trocar o tema, atualizar as sessões, a ajuda e sair, cada um com a tecla dele à direita, e no rodapé Ctrl+P os da aba](deck-commands.png)
 
 O rodapé mostra as teclas numa caixinha cada: à esquerda as da seleção, as que mais se usam com
 ela (o `Enter`, a sessão nova, ordenar, retomar, o PR, renomear, o grupo, as colunas, os detalhes,
@@ -584,6 +584,14 @@ deck update                                   # a versão mais nova
 
 Rode `deck --help` para todas as opções.
 
+### Sem o agy
+
+Quem tem o `agy` instalado e não quer vê-lo no deck o tira com o `Ctrl+D`: «Tirar o agy (Gemini) do
+deck» (`app:toggleAgy`), e o mesmo comando o traz de volta. O deck passa a ler só as contas do Claude
+Code, sem chamar o `agy`, a partir da próxima vez que abrir. A escolha fica gravada em
+`~/.config/deck/agy`. Nada do `agy` é apagado, e um `--agy-dir` na linha de comando ainda lê a pasta
+que você passar.
+
 ### Teclas
 
 O deck vem com as teclas de andar pela tela, que são dele, e uma tecla para quase todo comando.
@@ -694,6 +702,7 @@ do arquivo continua valendo.
 | `app:toggleDetails` | Mostrar ou esconder o painel de detalhes, sem a barra ao lado da lista; a escolha fica salva | agents | `d` |
 | `app:toggleClaude` | O Claude Code na barra ao lado da lista, ou a lista sozinha; a escolha fica salva | agents | `c` |
 | `app:toggleAutoUpdate` | O deck se atualizar sozinho, de hora em hora, ou só com `deck update`; a escolha fica salva | todas |  |
+| `app:toggleAgy` | [O `agy` no deck](#sem-o-agy), ou só as contas do Claude Code; a escolha fica salva | todas |  |
 | `app:new` | Criar uma sessão nova | agents | `space` |
 | `app:openNotice` | Abrir o aviso do canto: a sessão que espera você, ou o PR revisado | todas | `ctrl+o` |
 | `app:tabs` | [As abas](#suas-abas-um-comando-do-terminal-numa-aba): criar uma com um comando do terminal, ligar e desligar, editar, ordenar e tirar | todas |  |
@@ -833,6 +842,8 @@ As suas escolhas ficam em `~/.config/deck/` (ou `$XDG_CONFIG_HOME/deck/`), cada 
   que você o mostra ou esconde. Sem o arquivo, ele fica escondido.
 - `autoupdate`: `off` quando o deck não se atualiza sozinho ([Atualizar](#atualizar)) e `on` quando
   se atualiza, gravado pelo comando do `Ctrl+D`. Sem o arquivo, ele se atualiza.
+- `agy`: `off` quando o deck não lê as pastas do `agy` ([sem o agy](#sem-o-agy)) e `on` quando lê,
+  gravado pelo comando do `Ctrl+D`. Sem o arquivo, ele lê.
 - `links`: onde abrir os links, `browser` ou `terminal`, gravado nas **Configurações** ou com
   `--links` ([onde abrir os links](#onde-abrir-os-links)).
 - `order`: a ordem em que você deixou as sessões da aba agents, um id por linha, gravada a cada
