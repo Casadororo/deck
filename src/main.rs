@@ -14,6 +14,7 @@ mod saved;
 mod scan;
 mod search;
 mod theme;
+mod ttyd;
 mod ui;
 mod update;
 
@@ -236,6 +237,8 @@ struct App {
     offer: bool,
     /// What `cargo install` answers, while it installs vitals.
     installing: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    /// ttyd's service, read each time its tab shows and after Enter turns it on or off.
+    ttyd: Option<ttyd::State>,
     /// What deck says once it updated itself, while it looks for a newer version.
     updating: Option<std::sync::mpsc::Receiver<String>>,
     /// Where an agent's Claude Code shows, as the last frame laid it out: the size it opens in.
@@ -294,7 +297,7 @@ impl App {
         let claude = saved.claude();
         let tabs_read = saved.read("tabs").unwrap_or_default();
         let all = ui::parse_tabs(&tabs_read);
-        let tabs = ui::shown(&all);
+        let tabs = shown(&all, ttyd::inside());
         Self {
             tab: saved.tab(&tabs),
             all,
@@ -347,6 +350,7 @@ impl App {
             vitals: None,
             offer: false,
             installing: None,
+            ttyd: None,
             updating: None,
             room: Rect::new(0, 0, 80, 24),
             split: false,
@@ -494,6 +498,7 @@ impl App {
                 focused: pane.focused,
             }),
             offer: self.offer.then_some(self.installing.is_some()),
+            ttyd: self.ttyd.as_ref(),
             claude: self.claude,
             help: self.help,
             keys: &self.keys,
@@ -628,10 +633,40 @@ impl App {
         }
     }
 
-    /// A terminal tab's command: entering it.
+    /// A terminal tab's command: entering it; ttyd's, turning it on or off.
     fn term_commands(&self, tab: ui::Tab) -> Vec<search::Command> {
         let enter = search::Run::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        vec![self.command(format!("Entrar no {}", tab.name()), enter)]
+        let said = match tab {
+            ui::Tab::Ttyd if self.ttyd.as_ref().is_some_and(|state| state.on) => {
+                "Desligar o ttyd".into()
+            }
+            ui::Tab::Ttyd => "Ligar o ttyd: o deck no navegador de outro computador".into(),
+            _ => format!("Entrar no {}", tab.name()),
+        };
+        vec![self.command(said, enter)]
+    }
+
+    /// ttyd's service turned off if it runs, on if not, with deck as it runs now; then read again.
+    fn switch_ttyd(&mut self) {
+        let done = if self.ttyd.as_ref().is_some_and(|state| state.on) {
+            ttyd::turn_off()
+        } else {
+            let dir = self.saved.dir.clone();
+            let dir = dir.ok_or("sem HOME, o deck não tem pasta para o serviço".to_string());
+            std::env::current_exe()
+                .map_err(|error| format!("o deck não achou o próprio programa: {error}"))
+                .and_then(|deck| ttyd::turn_on(&deck, &dir?))
+        };
+        let state = ttyd::read();
+        self.message = Some(match done {
+            Err(error) => error,
+            Ok(()) if state.on => match &state.address {
+                Some(address) => format!("ttyd ligado: abra {address} no outro computador"),
+                None => "ttyd ligado, só neste computador: falta o Tailscale".into(),
+            },
+            Ok(()) => "ttyd desligado".into(),
+        });
+        self.ttyd = Some(state);
     }
 
     /// A command for Ctrl+P or Ctrl+D: what it says, what it does, and its key in the tab, if it
@@ -1032,6 +1067,9 @@ impl App {
             self.tab = tab;
             self.message = self.saved.save_tab(tab).err();
         }
+        if tab == ui::Tab::Ttyd {
+            self.ttyd = Some(ttyd::read());
+        }
         if tab.terminal() && !self.terms.contains_key(&tab) {
             self.message = self.open_term(tab).or(self.message.take());
         }
@@ -1321,7 +1359,7 @@ impl App {
     /// The tabs on from all of them; only their terminals stay. Out of a tab that left or is off,
     /// to the first tab on; the readings of a tab of deck's follow it.
     fn keep_tabs(&mut self) {
-        self.tabs = ui::shown(&self.all);
+        self.tabs = shown(&self.all, ttyd::inside());
         let tabs = &self.tabs;
         self.terms.retain(|tab, _| tabs.contains(tab));
         if let Some(menu) = self.tabs_menu.as_mut() {
@@ -3447,6 +3485,7 @@ impl App {
     fn term_key(&mut self, key: KeyEvent) -> Next {
         match key.code {
             KeyCode::Esc => return Next::Quit,
+            KeyCode::Enter if self.tab == ui::Tab::Ttyd => self.switch_ttyd(),
             KeyCode::Enter | KeyCode::Tab => {
                 if !self.terms.contains_key(&self.tab) {
                     self.message = self.open_term(self.tab);
@@ -3509,6 +3548,14 @@ fn cycle(at: usize, len: usize, ahead: bool) -> usize {
 /// Where vitals is installed from: its repository, built by this machine's cargo, as its README
 /// says and as `deck update` builds deck.
 const VITALS_GIT: &str = "https://github.com/victorlcampos/vitals";
+
+/// The tabs on that this deck shows: the one ttyd opened, `inside` a browser, has no ttyd tab, as
+/// it would turn off its own page.
+fn shown(all: &[(ui::Tab, bool)], inside: bool) -> Vec<ui::Tab> {
+    let mut tabs = ui::shown(all);
+    tabs.retain(|tab| !inside || *tab != ui::Tab::Ttyd);
+    tabs
+}
 
 /// The `vitals` on the PATH, the one a terminal would run.
 fn find_vitals() -> Option<PathBuf> {
@@ -3685,6 +3732,9 @@ fn main() -> io::Result<()> {
     app.infos = Some(moves::Asked::spawn("deck-info", |link: &String| {
         moves::github_info(link)
     }));
+    if app.tab == ui::Tab::Ttyd {
+        app.ttyd = Some(ttyd::read());
+    }
     if app.tab.terminal() {
         app.message = app.open_term(app.tab);
     }
@@ -4998,6 +5048,18 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn the_ttyd_tab_is_off_until_turned_on_and_never_in_the_deck_ttyd_opened() {
+        let all = ui::parse_tabs("");
+        assert!(!shown(&all, false).contains(&ui::Tab::Ttyd), "off at first");
+        let all = ui::parse_tabs("agents\nvitals\nttyd\n");
+        assert_eq!(
+            shown(&all, false),
+            [ui::Tab::Fleet, ui::Tab::Vitals, ui::Tab::Ttyd]
+        );
+        assert_eq!(shown(&all, true), [ui::Tab::Fleet, ui::Tab::Vitals]);
+    }
+
     #[test]
     fn the_vitals_tab_runs_vitals_and_without_it_offers_to_install_it() {
         let dir = scratch("vitals");

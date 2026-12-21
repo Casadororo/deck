@@ -60,6 +60,12 @@ All background sessions of every Claude Code config dir (`~/.claude`, `~/.claude
 [vitals](https://github.com/victorlcampos/vitals) inside deck: CPU, memory, disks and the Claude
 Code limits. Without it installed, the tab offers to install it.
 
+### ttyd (beta)
+
+deck in the browser of another computer, without SSH: `Enter` turns on a systemd user service that
+runs [ttyd](https://github.com/tsl0922/ttyd), and Tailscale publishes it to your own devices only.
+Off until you turn the tab on in `Ctrl+D` › Tabs; Linux only.
+
 ### Your own tabs
 
 Any terminal command can be a tab: `htop`, `lazygit`, `watch kubectl get pods`. The `+` on the top
@@ -121,7 +127,8 @@ Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · 
 - **Acts** on a session only through `claude` (`claude --bg`, `claude attach`, `claude rm`) or
   `agy` (`agy -p`, `agy --conversation`, `agy agentview`, `UpdateConversation` RPC /
   `agy conversations clean`), when you ask.
-- **Writes** only its own settings, in `~/.config/deck/`.
+- **Writes** only its own settings, in `~/.config/deck/`; the ttyd tab writes its systemd user
+  service there too, and systemd links it.
 
 ## Development
 

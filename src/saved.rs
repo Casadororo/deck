@@ -660,7 +660,10 @@ pub mod tests {
         let saved = Saved {
             dir: Some(dir.clone()),
         };
-        assert_eq!(saved.tabs(), Tab::ALL.map(|tab| (tab, true)).to_vec());
+        assert_eq!(
+            saved.tabs(),
+            Tab::ALL.map(|tab| (tab, tab != Tab::Ttyd)).to_vec()
+        );
         saved.save_tabs(&Tab::ALL.map(|tab| (tab, false))).unwrap();
         let written = saved.read("tabs").unwrap_or_default();
         for tab in Tab::ALL {
