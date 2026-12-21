@@ -467,6 +467,15 @@ pub fn encode(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
         }
     };
     match key.code {
+        // Windows `AltGr` (Right Alt) sets both CONTROL and ALT when composing characters like
+        // `ç` (`AltGr+,`), `é` (`AltGr+e`), or ABNT2 `/` and `?`: send the UTF-8 character as-is
+        // without prefixing ESC or turning punctuation into a control byte.
+        KeyCode::Char(c)
+            if (ctrl && alt && (!c.is_ascii() || (cfg!(windows) && c.is_ascii_punctuation())))
+                || (cfg!(windows) && alt && !ctrl && !c.is_ascii()) =>
+        {
+            c.to_string().into_bytes()
+        }
         KeyCode::Char(c) if ctrl => {
             let byte = match c.to_ascii_lowercase() {
                 letter @ 'a'..='z' => letter as u8 - b'a' + 1,
@@ -626,6 +635,29 @@ mod tests {
     fn sends_the_bytes_a_terminal_sends() {
         let none = KeyModifiers::NONE;
         assert_eq!(key(KeyCode::Char('é'), none), "é".as_bytes());
+        assert_eq!(
+            key(
+                KeyCode::Char('ç'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
+            "ç".as_bytes(),
+            "Windows AltGr+, should emit plain UTF-8 ç without ESC"
+        );
+        assert_eq!(
+            key(
+                KeyCode::Char('é'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
+            "é".as_bytes(),
+            "Windows AltGr+e should emit plain UTF-8 é without ESC"
+        );
+        assert_eq!(
+            key(
+                KeyCode::Char('É'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT
+            ),
+            "É".as_bytes(),
+        );
         assert_eq!(key(KeyCode::Char('c'), KeyModifiers::CONTROL), [3]);
         assert_eq!(key(KeyCode::Char('b'), KeyModifiers::ALT), b"\x1bb");
         assert_eq!(key(KeyCode::Enter, none), b"\r");

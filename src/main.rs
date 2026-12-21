@@ -2197,6 +2197,7 @@ impl App {
 
     /// What a key does to the app; what needs the terminal or the disk is left for the loop.
     fn press(&mut self, key: KeyEvent) -> Next {
+        let key = normalize_key(key);
         // While the agent has the keys, or a terminal tab, they are all its own, Ctrl+C and Esc
         // included; only Ctrl+Z, which leaves a `claude attach` anywhere, and Ctrl+], come back
         // to deck.
@@ -3692,6 +3693,23 @@ fn main() -> io::Result<()> {
     let result = run(&mut terminal, scanner, &mut app);
     restore_terminal();
     result
+}
+
+/// Strips `CONTROL | ALT` from characters composed with Windows `AltGr` (Right Alt), such as `ç`,
+/// `é`, `É`, and ABNT2 punctuation (`/` / `?`), so every text field, filter, and embedded terminal
+/// receives the character plainly instead of discarding it or prefixing it with ESC.
+fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    if let KeyCode::Char(c) = key.code {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let altgr = (ctrl && alt && (!c.is_ascii() || (cfg!(windows) && c.is_ascii_punctuation())))
+            || (cfg!(windows) && alt && !ctrl && !c.is_ascii());
+        if altgr {
+            key.modifiers
+                .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        }
+    }
+    key
 }
 
 /// Terminal backed by `SyncBackend` so every frame is emitted atomically inside DEC Mode 2026
@@ -5972,5 +5990,34 @@ mod tests {
             })
             .unwrap();
         assert!(terminal.backend().out.is_empty());
+    }
+
+    #[test]
+    fn altgr_composed_characters_work_in_deck_fields_and_preserve_real_shortcuts() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let dir = scratch("altgr-input");
+        let mut app = open(&dir);
+        fleet(&mut app);
+        press(&mut app, KeyCode::Char('1'));
+        // Open new-session prompt and type accented characters using Windows AltGr modifiers.
+        press(&mut app, KeyCode::Char(' '));
+        app.press(KeyEvent::new(KeyCode::Char('é'), altgr));
+        app.press(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.press(KeyEvent::new(KeyCode::Char('ç'), altgr));
+        app.press(KeyEvent::new(
+            KeyCode::Char('É'),
+            altgr | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(
+            app.agents.draft.as_ref().unwrap().prompt.text,
+            "é çÉ",
+            "AltGr composed characters must insert into deck's text fields"
+        );
+        // Real Ctrl+A / Alt+B shortcuts still keep their modifiers intact.
+        let ctrl_a = normalize_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(ctrl_a.modifiers, KeyModifiers::CONTROL);
+        let alt_b = normalize_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(alt_b.modifiers, KeyModifiers::ALT);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
