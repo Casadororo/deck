@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::agy::Provider;
 use crate::theme::{THEMES, find};
 
 /// `$XDG_CONFIG_HOME/deck`, or `~/.config/deck`.
@@ -15,7 +16,7 @@ pub fn dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+        .or_else(|| crate::agy::home_dir().map(|home| home.join(".config")))?;
     Some(base.join("deck"))
 }
 
@@ -216,6 +217,27 @@ impl Saved {
         self.write("session", &value, "o modelo e o esforço da sessão nova")
     }
 
+    /// The model and the effort a new `agy` session starts with, by their place in
+    /// `agy::MODELS` and `EFFORTS`.
+    pub fn agy_choice(&self) -> (usize, usize) {
+        use crate::agy::MODELS;
+        use crate::ui::fleet::EFFORTS;
+        let text = self.read("agy-session").unwrap_or_default();
+        let mut words = text.split_whitespace();
+        let mut at = |list: &[&str]| {
+            let word = words.next()?;
+            list.iter().position(|other| *other == word)
+        };
+        (at(&MODELS).unwrap_or(0), at(&EFFORTS).unwrap_or(0))
+    }
+
+    pub fn save_agy_choice(&self, model: usize, effort: usize) -> Result<(), String> {
+        use crate::agy::MODELS;
+        use crate::ui::fleet::EFFORTS;
+        let value = format!("{} {}", MODELS[model], EFFORTS[effort]);
+        self.write("agy-session", &value, "o modelo e o esforço do agy")
+    }
+
     /// The account a new session starts in, as you left it the last time, by its label (`2`);
     /// none is auto, also where the file says `auto`.
     pub fn account(&self) -> Option<String> {
@@ -372,10 +394,11 @@ impl Saved {
 /// How many agents killed `killed` keeps.
 const KILLED: usize = 50;
 
-/// An agent Ctrl+X killed, as `killed` keeps it: when, its name, and what `claude --bg --resume`
-/// takes to bring it back, in its account and its folder, with its model and its effort.
+/// An agent Ctrl+X killed, as `killed` keeps it: when, its provider, its name, and what
+/// `claude --bg --resume` or `agy` unarchive takes to bring it back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dead {
+    pub provider: Provider,
     pub at: u64,
     pub name: String,
     pub session: String,
@@ -387,7 +410,7 @@ pub struct Dead {
 
 impl Dead {
     fn line(&self) -> String {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "at": self.at,
             "name": self.name,
             "session": self.session,
@@ -395,13 +418,20 @@ impl Dead {
             "cwd": self.cwd.to_string_lossy(),
             "model": self.model,
             "effort": self.effort,
-        })
-        .to_string()
+        });
+        if self.provider != Provider::Claude {
+            obj["provider"] = serde_json::Value::String(self.provider.key().into());
+        }
+        obj.to_string()
     }
 
     fn of(value: &serde_json::Value) -> Option<Dead> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
         Some(Dead {
+            provider: value["provider"]
+                .as_str()
+                .map(Provider::from_key)
+                .unwrap_or(Provider::Claude),
             at: value["at"].as_u64().unwrap_or(0),
             name: text("name").unwrap_or_default(),
             session: text("session").filter(|session| !session.is_empty())?,
@@ -608,6 +638,11 @@ pub mod tests {
         assert_eq!(saved.account().as_deref(), Some("2"));
         saved.save_account(None).unwrap();
         assert_eq!(saved.account(), None);
+        // The new agy session's model and effort are saved independently.
+        assert_eq!(saved.agy_choice(), (0, 0));
+        saved.save_agy_choice(2, 3).unwrap();
+        assert_eq!(saved.agy_choice(), (2, 3));
+        assert_eq!(saved.choice(), (0, 3), "claude choice untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -639,6 +674,7 @@ pub mod tests {
         };
         assert!(saved.killed().is_empty());
         let dead = |at, session: &str| Dead {
+            provider: Provider::Claude,
             at,
             name: format!("agente {session}"),
             session: session.into(),
@@ -668,6 +704,13 @@ pub mod tests {
         }
         let all = saved.killed();
         assert_eq!((all.len(), all[0].at, all[49].at), (KILLED, 59, 10));
+        // An agy session round-trips with its provider kept, while legacy lines default to Claude.
+        let agy_dead = Dead {
+            provider: Provider::Agy,
+            ..dead(99, "agy-uuid-1")
+        };
+        saved.bury(&agy_dead).unwrap();
+        assert_eq!(saved.killed()[0], agy_dead);
         let _ = fs::remove_dir_all(saved.dir.unwrap());
     }
 

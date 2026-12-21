@@ -1,10 +1,12 @@
-//! The sessions deck starts, stops and brings back in Claude Code, and identity-checked local process
-//! control.
+//! The sessions deck starts, stops and brings back in Claude Code and Antigravity (`agy`), and
+//! identity-checked local process control.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+
+use crate::agy::Provider;
 
 /// A PID alone is never enough to authorize stopping a process.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,19 +49,49 @@ fn claude(process: &sysinfo::Process) -> bool {
     let Some(name) = process.exe().and_then(|exe| exe.file_name()?.to_str()) else {
         return false;
     };
-    if process.name().to_str() == Some("claude") || name == "claude" {
+    let lower = name.to_ascii_lowercase();
+    let proc_name = process
+        .name()
+        .to_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(proc_name.as_str(), "claude" | "claude.exe")
+        || matches!(lower.as_str(), "claude" | "claude.exe")
+    {
         return true;
     }
-    name == "node"
+    matches!(lower.as_str(), "node" | "node.exe")
         && process.cmd().get(1).is_some_and(|arg| {
             let script = Path::new(arg).file_name().and_then(|name| name.to_str());
             matches!(script, Some("claude" | "cli.js")) && arg.to_string_lossy().contains("claude")
         })
 }
 
+/// Whether the process is Antigravity CLI (`agy`).
+fn agy(process: &sysinfo::Process) -> bool {
+    let Some(name) = process.exe().and_then(|exe| exe.file_name()?.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let proc_name = process
+        .name()
+        .to_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(proc_name.as_str(), "agy" | "agy.exe") || matches!(lower.as_str(), "agy" | "agy.exe")
+}
+
 pub fn identity(system: &System, pid: u64) -> Option<Process> {
+    identity_for(system, pid, Provider::Claude)
+}
+
+pub fn identity_for(system: &System, pid: u64, provider: Provider) -> Option<Process> {
     let process = system.process(Pid::from_u32(u32::try_from(pid).ok()?))?;
-    claude(process).then(|| Process::of(process))?
+    let matches = match provider {
+        Provider::Claude => claude(process),
+        Provider::Agy => agy(process),
+    };
+    matches.then(|| Process::of(process))?
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,32 +102,47 @@ pub enum Stop {
         id: String,
         dir: PathBuf,
     },
+    /// Archives an `agy` conversation via `ConversationService/UpdateConversation` (recoverable
+    /// with `X`), or cleans it with `agy conversations clean --yes <session>` when no daemon runs.
+    AgyArchive {
+        session: String,
+        dir: PathBuf,
+    },
     Process(Process),
 }
 
 impl Stop {
     pub fn run(&self) -> Result<String, String> {
-        self.run_with("claude")
+        self.run_with("claude", "agy")
     }
 
-    fn run_with(&self, claude: &str) -> Result<String, String> {
+    fn run_with(&self, claude: &str, agy: &str) -> Result<String, String> {
         match self {
             Self::Remove { id, dir } => session(claude, "rm", id, dir)
                 .map(|()| format!("agente {id} removido do claude agents")),
+            Self::AgyArchive { session, dir } => {
+                let short: String = session.chars().take(8).collect();
+                match crate::agy::archive_or_clean(agy, dir, session)? {
+                    true => Ok(format!("conversa {short} arquivada no agy")),
+                    false => Ok(format!("conversa {short} removida do agy")),
+                }
+            }
             Self::Process(target) => stop_process(target),
         }
     }
 }
 
-/// A session the agents tab starts or brings back, in its own Claude Code account.
+/// A session the agents tab starts or brings back, in its own Claude Code or `agy` account.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Session {
-    /// `claude --bg --model <model> <prompt>`, in the folder chosen: a new session.
+    /// `claude --bg --model <model> <prompt>` or `agy -p <prompt> --model <model>`, in the folder
+    /// chosen: a new session.
     New {
+        provider: Provider,
         dir: PathBuf,
         cwd: PathBuf,
         model: String,
-        /// `claude --effort`, when one was chosen.
+        /// `--effort`, when one was chosen.
         effort: Option<String>,
         prompt: String,
     },
@@ -104,21 +151,28 @@ pub enum Session {
     /// on as the same session, with its conversation, model and effort. A `claude --bg --resume`
     /// would start another session beside it instead.
     Continue { id: String, dir: PathBuf },
+    /// An `agy` conversation continued in background: `agy --conversation <session> -p continue`.
+    AgyContinue {
+        session: String,
+        dir: PathBuf,
+        cwd: PathBuf,
+    },
     /// A session stopped: `claude respawn`, back in the background with its conversation.
     Respawn { id: String, dir: PathBuf },
-    /// A session Ctrl+X killed, which `claude rm` took out of `claude agents` with its worktree
-    /// but not its conversation: `claude --bg --resume <session>`, in the folder it ran in, or
-    /// the nearest one left, brings it back under the same id, waiting for you to say what next.
+    /// A session Ctrl+X killed: for Claude Code, `claude --bg --resume <session>`; for `agy`,
+    /// unarchived via `UpdateConversation`.
     Recover {
+        provider: Provider,
         session: String,
         dir: PathBuf,
         cwd: PathBuf,
         model: Option<String>,
         effort: Option<String>,
     },
-    /// A session renamed: Claude Code's own `/rename`, typed into a `claude attach` of it that
-    /// leaves after. The session goes on, even while it works.
+    /// A session renamed: Claude Code's `/rename` typed into `claude attach`, or `agy`'s
+    /// `UpdateConversation` (with annotation fallback).
     Rename {
+        provider: Provider,
         id: String,
         dir: PathBuf,
         name: String,
@@ -127,12 +181,21 @@ pub enum Session {
 
 impl Session {
     pub fn run(&self) -> Result<String, String> {
-        self.run_with("claude")
+        self.run_with("claude", "agy")
     }
 
-    fn run_with(&self, claude: &str) -> Result<String, String> {
+    fn run_with(&self, claude: &str, agy: &str) -> Result<String, String> {
         match self {
             Self::New {
+                provider: Provider::Agy,
+                dir,
+                cwd,
+                model,
+                effort,
+                prompt,
+            } => crate::agy::new_session(agy, dir, cwd, model, effort.as_deref(), prompt),
+            Self::New {
+                provider: Provider::Claude,
                 dir,
                 cwd,
                 model,
@@ -153,7 +216,10 @@ impl Session {
                     let account = if crate::is_default_dir(dir) {
                         String::new()
                     } else {
-                        format!("CLAUDE_CONFIG_DIR={} ", crate::ui::tilde(&dir.to_string_lossy()))
+                        format!(
+                            "CLAUDE_CONFIG_DIR={} ",
+                            crate::ui::tilde(&dir.to_string_lossy())
+                        )
                     };
                     format!(
                         "o Claude Code não confia nesta pasta ainda: rode `cd {} && {account}claude`, aceite e dê enter de novo",
@@ -172,7 +238,24 @@ impl Session {
                 settle(&mut attach, Duration::from_secs(3), false);
                 Ok(format!("{id} retomada com “continue”"))
             }
+            Self::AgyContinue { session, dir, cwd } => {
+                crate::agy::continue_session(agy, dir, cwd, session)
+            }
             Self::Recover {
+                provider: Provider::Agy,
+                session: whole,
+                dir,
+                ..
+            } => {
+                if !valid(whole) {
+                    return Err("identificador de conversa inválido".into());
+                }
+                crate::agy::unarchive(dir, whole)?;
+                let id: String = whole.chars().take(8).collect();
+                Ok(format!("{id} de volta no agy"))
+            }
+            Self::Recover {
+                provider: Provider::Claude,
                 session: whole,
                 dir,
                 cwd,
@@ -189,9 +272,18 @@ impl Session {
             }
             Self::Respawn { id, dir } => session(claude, "respawn", id, dir)
                 .map(|()| format!("{id} de volta, em background")),
-            Self::Rename { id, dir, name } => {
-                rename(claude, id, dir, name).map(|()| format!("agora se chama «{name}»"))
-            }
+            Self::Rename {
+                provider: Provider::Agy,
+                id,
+                dir,
+                name,
+            } => crate::agy::rename(dir, id, name).map(|()| format!("agora se chama «{name}»")),
+            Self::Rename {
+                provider: Provider::Claude,
+                id,
+                dir,
+                name,
+            } => rename(claude, id, dir, name).map(|()| format!("agora se chama «{name}»")),
         }
     }
 }
@@ -395,9 +487,12 @@ fn stop_process(target: &Process) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::saved::tests::{executable, scratch};
+    #[cfg(unix)]
+    use crate::saved::tests::executable;
+    use crate::saved::tests::scratch;
 
     /// One POSIX shell word.
+    #[cfg(unix)]
     fn quote(word: &str) -> String {
         format!("'{}'", word.replace('\'', "'\\''"))
     }
@@ -430,6 +525,7 @@ mod tests {
         );
         executable(&program, &script);
         let new = |effort: Option<&str>| Session::New {
+            provider: Provider::Claude,
             dir: dir.join("account"),
             cwd: dir.clone(),
             model: "opus".into(),
@@ -437,13 +533,13 @@ mod tests {
             prompt: "Faz o filtro".into(),
         };
         let claude = program.to_str().unwrap();
-        assert!(new(Some("low")).run_with(claude).is_ok());
+        assert!(new(Some("low")).run_with(claude, "agy").is_ok());
         assert_eq!(
             std::fs::read_to_string(&output).unwrap(),
             "--bg\n--model\nopus\n--effort\nlow\nFaz o filtro\n"
         );
         // Without an effort chosen, Claude Code's own.
-        assert!(new(None).run_with(claude).is_ok());
+        assert!(new(None).run_with(claude, "agy").is_ok());
         assert_eq!(
             std::fs::read_to_string(&output).unwrap(),
             "--bg\n--model\nopus\nFaz o filtro\n"
@@ -453,7 +549,7 @@ mod tests {
             &program,
             "#!/bin/sh\necho 'Workspace not trusted. Run `claude` in /x once and accept the trust prompt, then retry.' >&2\nexit 1\n",
         );
-        let refused = new(None).run_with(claude).unwrap_err();
+        let refused = new(None).run_with(claude, "agy").unwrap_err();
         let account = dir.join("account");
         assert!(
             refused.contains("não confia nesta pasta")
@@ -486,7 +582,7 @@ mod tests {
             dir: dir.join("account"),
         };
         assert_eq!(
-            continued.run_with(program.to_str().unwrap()),
+            continued.run_with(program.to_str().unwrap(), "agy"),
             Ok("job-123 retomada com “continue”".into())
         );
         let account = dir.join("account");
@@ -519,6 +615,7 @@ mod tests {
         executable(&program, &script);
         // `claude rm` took the worktree it ran in.
         let recover = Session::Recover {
+            provider: Provider::Claude,
             session: "1a2b3c4d-0000".into(),
             dir: dir.join("account"),
             cwd: dir.join("wt/gone"),
@@ -526,7 +623,7 @@ mod tests {
             effort: None,
         };
         assert_eq!(
-            recover.run_with(program.to_str().unwrap()),
+            recover.run_with(program.to_str().unwrap(), "agy"),
             Ok("1a2b3c4d de volta, em background".into())
         );
         assert_eq!(
@@ -556,7 +653,7 @@ mod tests {
             dir: dir.join("account"),
         };
         assert_eq!(
-            remove.run_with(program.to_str().unwrap()),
+            remove.run_with(program.to_str().unwrap(), "agy"),
             Ok("agente job-123 removido do claude agents".into())
         );
         assert_eq!(
@@ -569,7 +666,7 @@ mod tests {
             "#!/bin/sh\necho\necho 'job-123 has unpushed commits' >&2\nexit 1\n",
         );
         assert_eq!(
-            remove.run_with(program.to_str().unwrap()),
+            remove.run_with(program.to_str().unwrap(), "agy"),
             Err("claude rm job-123: job-123 has unpushed commits".into())
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -593,5 +690,137 @@ mod tests {
         bystander.wait().unwrap();
         let own = Process::of(system.process(Pid::from_u32(std::process::id())).unwrap()).unwrap();
         assert!(stop_process(&own).is_err());
+    }
+
+    #[test]
+    fn agy_rename_archive_and_recover_talk_to_live_daemon_and_fall_back_to_annotations() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = scratch("agy-actions");
+        std::fs::create_dir_all(dir.join("daemon")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap();
+                bodies.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                let _ = sock.write_all(resp.as_bytes());
+            }
+            bodies
+        });
+        std::fs::write(
+            dir.join("daemon").join(format!("cli_{port}.json")),
+            serde_json::json!({
+                "pid": std::process::id(),
+                "httpPort": port,
+                "csrfToken": "tok-act"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let id = "11111111-2222-3333-4444-555555555555";
+        let renamed = Session::Rename {
+            provider: Provider::Agy,
+            id: id.into(),
+            dir: dir.clone(),
+            name: "Novo nome".into(),
+        };
+        assert_eq!(
+            renamed.run_with("claude", "agy"),
+            Ok("agora se chama «Novo nome»".into())
+        );
+
+        let archived = Stop::AgyArchive {
+            session: id.into(),
+            dir: dir.clone(),
+        };
+        assert_eq!(
+            archived.run_with("claude", "agy"),
+            Ok("conversa 11111111 arquivada no agy".into())
+        );
+
+        let recovered = Session::Recover {
+            provider: Provider::Agy,
+            session: id.into(),
+            dir: dir.clone(),
+            cwd: dir.clone(),
+            model: None,
+            effort: None,
+        };
+        assert_eq!(
+            recovered.run_with("claude", "agy"),
+            Ok("11111111 de volta no agy".into())
+        );
+
+        let calls = server.join().unwrap();
+        assert!(calls[0].contains("\"title\":\"Novo nome\""), "{}", calls[0]);
+        assert!(calls[1].contains("\"archived\":true"), "{}", calls[1]);
+        assert!(calls[2].contains("\"archived\":false"), "{}", calls[2]);
+
+        // Without a daemon, rename falls back to annotations/<id>.pbtxt.
+        let offline = scratch("agy-offline-rename");
+        std::fs::create_dir_all(&offline).unwrap();
+        let renamed = Session::Rename {
+            provider: Provider::Agy,
+            id: id.into(),
+            dir: offline.clone(),
+            name: "Sem daemon".into(),
+        };
+        assert!(renamed.run_with("claude", "agy").is_ok());
+        assert_eq!(
+            crate::agy::read_annotation(&offline.join("annotations").join(format!("{id}.pbtxt")))
+                .title
+                .as_deref(),
+            Some("Sem daemon")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&offline);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_new_session_and_continue_invoke_agy_with_model_effort_and_conversation() {
+        let dir = scratch("agy-cli-run");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("agy");
+        let output = dir.join("called");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+            quote(output.to_str().unwrap())
+        );
+        executable(&program, &script);
+        let agy = program.to_str().unwrap();
+
+        let new = Session::New {
+            provider: Provider::Agy,
+            dir: dir.join("account"),
+            cwd: dir.clone(),
+            model: "gemini-4-neon".into(),
+            effort: Some("xhigh".into()),
+            prompt: "Faz o PR".into(),
+        };
+        assert!(new.run_with("claude", agy).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "-p\nFaz o PR\n--model\ngemini-4-neon\n--effort\nxhigh\n"
+        );
+
+        let cont = Session::AgyContinue {
+            session: "11111111-2222-3333-4444-555555555555".into(),
+            dir: dir.join("account"),
+            cwd: dir.clone(),
+        };
+        assert!(cont.run_with("claude", agy).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "--conversation\n11111111-2222-3333-4444-555555555555\n-p\ncontinue\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
