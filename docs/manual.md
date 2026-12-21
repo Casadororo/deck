@@ -65,7 +65,7 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
 
 ![A aba agents num terminal de 140 x 36: em cima, um cartão por conta, ana@acme.dev, ana@acme.ai e ana@acme.io, cada um na cor dela, com a organização, o plano, o gráfico das últimas 5 horas do limite de 5 horas e o dos últimos 7 dias do da semana, com quanto falta para cada um zerar, e as sessões por estado, e a de mais folga marcada; embaixo, a linha de filtros e as sessões de cada conta por repositório, billing, agents e portal: o nome, o que ela pergunta ou faz e, à direita, o modelo, o esforço, os tokens, os PRs em que ela trabalhou e há quanto tempo mudou](agents.png)
 
-![A aba agents com contas do Claude Code e do agy / Gemini juntas, num terminal de 140 x 36: o cartão agy mostra o e-mail logado, Antigravity · Gemini, os limites de 5 horas e da semana e as sessões dela; na lista, os modelos Gemini (neon 4, carbon 4), esforço, tokens e PRs aparecem ao lado das sessões do Claude Code](agents-agy.png)
+![A aba agents com contas do Claude Code e do agy / Gemini juntas, num terminal de 140 x 36: os cartões conta 1 e agy ficam no alto com os limites de 5 horas e da semana; abaixo, as sessões ficam unificadas por repositório sem coluna extra, com o prefixo colorido agy antes do nome das sessões Gemini (neon 4, carbon 4), esforço, tokens e PRs](agents-agy.png)
 
 - **Um cartão por conta**, na cor dela: quem está logado, o plano, quanto foi do limite de 5 horas
   e do da semana, com quanto falta para zerar, um gráfico de cada um (as últimas 5 horas e os
@@ -166,9 +166,14 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
   sessão do Claude Code (com o `CLAUDE_CONFIG_DIR` da conta dela) ou o `agy --conversation <id>`
   de uma sessão do `agy` (com o `ANTIGRAVITY_APP_DATA_DIR` quando diferente do padrão), como na
   [sessão dentro do deck](#o-claude-code-da-sessão-dentro-do-deck): `Ctrl+Z` volta para a lista,
-  `Tab` volta para a sessão e `Esc` a fecha. Na linha de uma conta, o `Enter` abre o
-  `claude agents` ou o `agy agentview` dela. Com o painel ao lado da lista, a sessão escolhida
-  aparece ao lado, com os detalhes em cima e o terminal dela embaixo, acompanhando a seleção.
+  `Tab` volta para a sessão e `Esc` a recolhe. Conversas abertas do `agy` ficam vivas em segundo
+  plano quando você sai com `Ctrl+Z`/`Esc` ou abre outra conversa, sem encerrar o turno em
+  andamento (só o `Ctrl+X` a arquiva/encerra). Quando há contas do Claude Code e do `agy` na mesma
+  máquina, a lista abre unificada por repositório com o prefixo colorido `agy ` inline antes do
+  nome das sessões Gemini, sem ocupar uma coluna extra; o `g` continua alternando o agrupamento por
+  conta. Na linha de uma conta (ou clicando no cartão dela), o `Enter` abre o `claude agents` ou o
+  `agy agentview`. Com o painel ao lado da lista, a sessão escolhida aparece ao lado, com os
+  detalhes em cima e o terminal dela embaixo, acompanhando a seleção.
 - **Criar uma sessão nova** (`espaço`), como o `claude agents` começa uma: uma caixa no lugar do
   rodapé para escrever o pedido, que quebra entre palavras onde a caixa acaba, como no Claude Code
   (`Alt+Enter`, ou `Shift+Enter`, quebra a linha, e `↑↓` anda entre elas), e, embaixo, onde e como
