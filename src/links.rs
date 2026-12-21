@@ -1,7 +1,8 @@
 //! Browser links or terminal hyperlinks, chosen independently on each machine.
 use std::io::{self, Write};
 
-use ratatui::DefaultTerminal;
+use ratatui::Terminal;
+use ratatui::backend::Backend;
 use ratatui::crossterm::{
     cursor::MoveTo,
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
@@ -44,7 +45,10 @@ fn hyperlink(url: &str) -> Result<String, String> {
 
 /// One URL at a time, without ellipses; OSC 8 keeps the target whole at any width.
 /// Mouse reporting is disabled so the terminal can handle Ctrl+click itself.
-pub fn show(terminal: &mut DefaultTerminal, links: &[String]) -> Result<(), String> {
+pub fn show<B: Backend>(terminal: &mut Terminal<B>, links: &[String]) -> Result<(), String>
+where
+    B::Error: std::fmt::Display,
+{
     let encoded: Vec<_> = links
         .iter()
         .map(|url| hyperlink(url))
@@ -57,7 +61,9 @@ pub fn show(terminal: &mut DefaultTerminal, links: &[String]) -> Result<(), Stri
     let result = (|| -> io::Result<()> {
         let mut selected = 0;
         loop {
-            let size = terminal.size()?;
+            let size = terminal
+                .size()
+                .map_err(|e| io::Error::other(e.to_string()))?;
             execute!(out, Clear(ClearType::All), MoveTo(0, 0))?;
             writeln!(out, "Links — {}/{}\r", selected + 1, links.len())?;
             writeln!(out, "Ctrl+clique no link · ↑↓ troca · Esc volta\r")?;
@@ -86,8 +92,10 @@ pub fn show(terminal: &mut DefaultTerminal, links: &[String]) -> Result<(), Stri
         }
         Ok(())
     })();
-    let restored = execute!(out, EnableMouseCapture).and_then(|()| terminal.clear());
-    result.and(restored).map_err(|e| e.to_string())
+    let restored = execute!(out, EnableMouseCapture)
+        .map_err(|e| e.to_string())
+        .and_then(|()| terminal.clear().map_err(|e| e.to_string()));
+    result.map_err(|e| e.to_string()).and(restored)
 }
 
 #[cfg(test)]

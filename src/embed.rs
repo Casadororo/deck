@@ -4,8 +4,9 @@
 //! the pane closes, as it does when `claude attach` exits anywhere.
 
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::buffer::Buffer;
@@ -17,16 +18,30 @@ use crate::agy::Provider;
 
 /// Lines kept above the screen, for the mouse wheel to scroll back to.
 const SCROLLBACK: usize = 2000;
+/// Maximum time to buffer bytes inside a DEC Mode 2026 synchronized update before forcing a flush.
+const SYNC_MAX_WAIT: Duration = Duration::from_millis(50);
+/// Maximum buffered bytes inside a DEC Mode 2026 synchronized update before forcing a flush.
+const SYNC_MAX_BYTES: usize = 256 * 1024;
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
 
 pub struct Embed {
     /// Which agent CLI runs in this terminal pane.
     pub provider: Provider,
+    /// Account directory (`~/.claude*` or `~/.gemini/antigravity-cli*`) this pane belongs to.
+    pub dir: PathBuf,
     /// The agent's session: what `claude attach` or `agy --conversation` took.
     pub id: String,
     pub name: String,
     /// The keys go to the agent; without focus they go to deck, and the pane only shows.
     pub focused: bool,
+    /// Whether the user interacted with (or explicitly opened) this pane: used so deck keeps live
+    /// `agy` conversations alive in the background when switching to another conversation.
+    pub touched: bool,
     parser: vt100::Parser<Replies>,
+    /// Buffers DEC Mode 2026 synchronized frames from the child so `vt100` never exposes a
+    /// half-drawn screen or mid-redraw cursor position.
+    sync: SyncBuffer,
     output: Receiver<Vec<u8>>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -36,6 +51,77 @@ pub struct Embed {
     pub ended: Option<String>,
     /// When the program started, in seconds since the epoch.
     pub since: u64,
+}
+
+#[derive(Default)]
+struct SyncBuffer {
+    buf: Vec<u8>,
+    since: Option<Instant>,
+}
+
+impl SyncBuffer {
+    /// Feeds `chunk` through the DEC 2026 filter, passing complete chunks or synchronized frames
+    /// to `parser`. Returns true when `parser` processed new bytes.
+    fn push(&mut self, chunk: &[u8], now: Instant, parser: &mut vt100::Parser<Replies>) -> bool {
+        if self.since.is_none() && find_bytes(chunk, SYNC_BEGIN).is_none() {
+            parser.process(chunk);
+            return !chunk.is_empty();
+        }
+        let mut processed = false;
+        self.buf.extend_from_slice(chunk);
+        loop {
+            if self.since.is_none() {
+                if let Some(at) = find_bytes(&self.buf, SYNC_BEGIN) {
+                    if at > 0 {
+                        parser.process(&self.buf[..at]);
+                        processed = true;
+                    }
+                    self.buf.drain(..at + SYNC_BEGIN.len());
+                    self.since = Some(now);
+                } else {
+                    if !self.buf.is_empty() {
+                        parser.process(&self.buf);
+                        self.buf.clear();
+                        processed = true;
+                    }
+                    break;
+                }
+            }
+            if let Some(end) = find_bytes(&self.buf, SYNC_END) {
+                if end > 0 {
+                    parser.process(&self.buf[..end]);
+                    processed = true;
+                }
+                self.buf.drain(..end + SYNC_END.len());
+                self.since = None;
+            } else {
+                break;
+            }
+        }
+        processed |= self.flush_if_stale(now, parser);
+        processed
+    }
+
+    /// Flushes a synchronized frame if the child did not close it within `SYNC_MAX_WAIT` or
+    /// `SYNC_MAX_BYTES`, so a non-compliant child can never freeze the pane.
+    fn flush_if_stale(&mut self, now: Instant, parser: &mut vt100::Parser<Replies>) -> bool {
+        let stale = self
+            .since
+            .is_some_and(|since| now.saturating_duration_since(since) >= SYNC_MAX_WAIT)
+            || self.buf.len() >= SYNC_MAX_BYTES;
+        if stale && !self.buf.is_empty() {
+            parser.process(&self.buf);
+            self.buf.clear();
+            self.since = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// What the emulator answers back to the program: the questions a terminal must answer, or the
@@ -96,7 +182,9 @@ impl Embed {
         } else {
             command.env("CLAUDE_CONFIG_DIR", claude_dir);
         }
-        Self::spawn(command, id, name, (rows, cols))
+        let mut embed = Self::spawn(command, id, name, (rows, cols))?;
+        embed.dir = claude_dir.to_path_buf();
+        Ok(embed)
     }
 
     /// `agy <args>` in a terminal of `rows` x `cols`, in the Antigravity directory `agy_dir`
@@ -115,7 +203,14 @@ impl Embed {
         crate::agy::apply_pty_env(&mut command, agy_dir);
         let mut embed = Self::spawn_in(command, id, name, cwd, (rows, cols))?;
         embed.provider = Provider::Agy;
+        embed.dir = agy_dir.to_path_buf();
         Ok(embed)
+    }
+
+    /// Whether this pane hosts an individual `agy --conversation <id>` (as opposed to Claude
+    /// Code's thin `claude attach` viewer or `agy agentview`).
+    pub fn is_agy_conversation(&self) -> bool {
+        self.provider == Provider::Agy && !self.id.starts_with("agents ")
     }
 
     pub fn spawn(
@@ -171,10 +266,13 @@ impl Embed {
             })?;
         Ok(Self {
             provider: Provider::Claude,
+            dir: PathBuf::new(),
             id: id.to_string(),
             name: name.to_string(),
             focused: true,
+            touched: false,
             parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Replies::default()),
+            sync: SyncBuffer::default(),
             output,
             writer,
             master: pair.master,
@@ -187,15 +285,21 @@ impl Embed {
     /// Takes in what the program wrote since the last call and answers what it asked. True when
     /// the screen changed.
     pub fn pump(&mut self) -> bool {
+        let now = Instant::now();
         let mut changed = false;
         loop {
             match self.output.try_recv() {
                 Ok(bytes) => {
-                    self.parser.process(&bytes);
-                    changed = true;
+                    changed |= self.sync.push(&bytes, now, &mut self.parser);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    if !self.sync.buf.is_empty() {
+                        self.parser.process(&self.sync.buf);
+                        self.sync.buf.clear();
+                        self.sync.since = None;
+                        changed = true;
+                    }
                     if self.ended.is_none() {
                         let status = self.child.as_mut().map(|child| child.try_wait());
                         self.ended = Some(match status {
@@ -208,6 +312,7 @@ impl Embed {
                 }
             }
         }
+        changed |= self.sync.flush_if_stale(now, &mut self.parser);
         let replies = std::mem::take(&mut self.parser.callbacks_mut().out);
         if !replies.is_empty() {
             self.write(&replies);
@@ -238,6 +343,7 @@ impl Embed {
         let screen = self.parser.screen();
         let bytes = encode(key, screen.application_cursor());
         if !bytes.is_empty() {
+            self.touched = true;
             // Typing goes back to the bottom, as in a terminal.
             self.parser.screen_mut().set_scrollback(0);
             self.write(&bytes);
@@ -245,6 +351,7 @@ impl Embed {
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.touched = true;
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         if self.parser.screen().bracketed_paste() {
             self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
@@ -360,6 +467,15 @@ pub fn encode(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
         }
     };
     match key.code {
+        // Windows `AltGr` (Right Alt) sets both CONTROL and ALT when composing characters like
+        // `ç` (`AltGr+,`), `é` (`AltGr+e`), or ABNT2 `/` and `?`: send the UTF-8 character as-is
+        // without prefixing ESC or turning punctuation into a control byte.
+        KeyCode::Char(c)
+            if (ctrl && alt && (!c.is_ascii() || (cfg!(windows) && c.is_ascii_punctuation())))
+                || (cfg!(windows) && alt && !ctrl && !c.is_ascii()) =>
+        {
+            c.to_string().into_bytes()
+        }
         KeyCode::Char(c) if ctrl => {
             let byte = match c.to_ascii_lowercase() {
                 letter @ 'a'..='z' => letter as u8 - b'a' + 1,
@@ -519,6 +635,29 @@ mod tests {
     fn sends_the_bytes_a_terminal_sends() {
         let none = KeyModifiers::NONE;
         assert_eq!(key(KeyCode::Char('é'), none), "é".as_bytes());
+        assert_eq!(
+            key(
+                KeyCode::Char('ç'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
+            "ç".as_bytes(),
+            "Windows AltGr+, should emit plain UTF-8 ç without ESC"
+        );
+        assert_eq!(
+            key(
+                KeyCode::Char('é'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
+            "é".as_bytes(),
+            "Windows AltGr+e should emit plain UTF-8 é without ESC"
+        );
+        assert_eq!(
+            key(
+                KeyCode::Char('É'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT
+            ),
+            "É".as_bytes(),
+        );
         assert_eq!(key(KeyCode::Char('c'), KeyModifiers::CONTROL), [3]);
         assert_eq!(key(KeyCode::Char('b'), KeyModifiers::ALT), b"\x1bb");
         assert_eq!(key(KeyCode::Enter, none), b"\r");
@@ -565,6 +704,24 @@ mod tests {
         assert!(encode_mouse(up, none, (0, 0), Mode::Press, Encoding::Sgr).is_empty());
         let moved = MouseEventKind::Moved;
         assert!(encode_mouse(moved, none, (0, 0), Mode::ButtonMotion, Encoding::Sgr).is_empty());
+    }
+
+    #[test]
+    fn buffers_synchronized_update_frames_until_complete() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 20, 0, Replies::default());
+        let mut sync = SyncBuffer::default();
+        let t0 = Instant::now();
+        // A partial DEC 2026 frame is held so mid-draw cursor movement never leaks.
+        assert!(!sync.push(b"\x1b[?2026h\x1b[2;5Hmid", t0, &mut parser));
+        assert!(parser.screen().contents().is_empty());
+        // Closing the frame delivers the whole redraw atomically.
+        assert!(sync.push(b"\x1b[1;1Hfinal\x1b[?2026l", t0, &mut parser));
+        assert!(parser.screen().contents().contains("final"));
+        assert_eq!(parser.screen().cursor_position(), (0, 5));
+        // A broken/unclosed sync block still flushes after SYNC_MAX_WAIT.
+        assert!(!sync.push(b"\x1b[?2026hlate", t0, &mut parser));
+        assert!(sync.flush_if_stale(t0 + SYNC_MAX_WAIT, &mut parser));
+        assert!(parser.screen().contents().contains("late"));
     }
 
     #[test]

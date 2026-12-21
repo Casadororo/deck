@@ -249,11 +249,18 @@ impl Saved {
         self.write("account", value, "a conta da sessão nova")
     }
 
-    /// Whether the agents tab hides its idle and stopped sessions; anything but `on` shows them.
-    /// Whether the agents' sessions of every account show together, by folder only.
+    /// Whether the agents' sessions of every account show together, by folder only; `None` when
+    /// the user has not chosen yet (letting deck default to unified when Claude and `agy` coexist).
+    pub fn together_saved(&self) -> Option<bool> {
+        match self.read("together")?.as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn together(&self) -> bool {
-        self.read("together")
-            .is_some_and(|together| together == "on")
+        self.together_saved().unwrap_or(false)
     }
 
     pub fn save_together(&self, together: bool) -> Result<(), String> {

@@ -23,13 +23,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, TestBackend, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
-use ratatui::{DefaultTerminal, Terminal};
+use ratatui::crossterm::terminal::{EndSynchronizedUpdate, EnterAlternateScreen, enable_raw_mode};
+use ratatui::layout::{Position, Rect, Size};
 
 use saved::Saved;
 use scan::{Scanner, Snapshot};
@@ -210,8 +213,11 @@ struct App {
     commands: Option<search::Commands>,
     /// Where the theme, the tab, the details panel and the agents' order are kept between runs.
     saved: Saved,
-    /// The agent's Claude Code opened with Enter, live inside deck.
+    /// The agent's Claude Code or `agy` opened with Enter, live inside deck.
     embed: Option<embed::Embed>,
+    /// Live `agy --conversation` panes parked in the background so switching to another
+    /// conversation or pressing `Esc` never kills an active `agy` process/turn.
+    agy_embeds: HashMap<(PathBuf, String), embed::Embed>,
     /// The `vitals` on the PATH as deck opened, or the one installed since: its tab runs it.
     vitals: Option<PathBuf>,
     /// Every tab, as `tabs` in deck's folder lists them, and whether it is on; the ones on, in the
@@ -337,6 +343,7 @@ impl App {
             keys: keys::Keys::read(&saved),
             saved,
             embed: None,
+            agy_embeds: HashMap::new(),
             vitals: None,
             offer: false,
             installing: None,
@@ -956,7 +963,7 @@ impl App {
         // Hidden, the agent open beside the list closes, the session goes on: no `claude attach`
         // stays open for a pane that does not show. Shown again, it follows the selection anew.
         if !self.claude {
-            self.embed = None;
+            self.park_embed(false);
         }
         self.follow = (None, None);
         self.message = Some(match self.saved.save_claude(self.claude) {
@@ -1414,9 +1421,14 @@ impl App {
         }
         if let Some(embed) = self.embed.as_mut().filter(|embed| embed.id == agent.id) {
             embed.focus(true);
+            embed.touched = true;
             return None;
         }
-        self.attach_agent(&agent)
+        let err = self.attach_agent(&agent);
+        if let Some(embed) = self.embed.as_mut() {
+            embed.touched = true;
+        }
+        err
     }
 
     /// An account's `claude agents` or `agy agentview`, its own list of sessions, inside deck.
@@ -1438,6 +1450,45 @@ impl App {
         self.start(provider, args, &id, &name, dir, None)
     }
 
+    /// Parks the open `agy --conversation` pane in `self.agy_embeds` instead of dropping/killing
+    /// it when switching conversations or leaving the pane; drops Claude `attach`, `agy
+    /// agentview`, ended panes, or untouched idle `follow()` previews. Returns `true` if parked.
+    fn park_embed(&mut self, keep_untouched: bool) -> bool {
+        let Some(mut embed) = self.embed.take() else {
+            return false;
+        };
+        if embed.is_agy_conversation() && embed.ended.is_none() {
+            let active = self.snap.sessions.iter().any(|s| {
+                s.claude_dir == embed.dir
+                    && s.id == embed.id
+                    && matches!(
+                        ui::fleet::state(s),
+                        scan::Activity::Working | scan::Activity::Waiting | scan::Activity::Shell
+                    )
+            });
+            if keep_untouched || embed.touched || active {
+                embed.focus(false);
+                self.agy_embeds
+                    .insert((embed.dir.clone(), embed.id.clone()), embed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Terminates any live open or parked `agy` pane for `(dir, id)`, e.g. when archiving/stopping
+    /// the conversation with `Ctrl+X`.
+    fn close_agy_embed(&mut self, dir: &Path, id: &str) {
+        self.agy_embeds.remove(&(dir.to_path_buf(), id.to_string()));
+        if self
+            .embed
+            .as_ref()
+            .is_some_and(|embed| embed.dir == dir && embed.id == id)
+        {
+            self.embed = None;
+        }
+    }
+
     /// The agent's `claude attach` or `agy --conversation`, with the keys, where the last frame
     /// left room for it.
     fn attach_agent(&mut self, agent: &scan::Agent) -> Option<String> {
@@ -1450,20 +1501,34 @@ impl App {
                 &agent.claude_dir,
                 None,
             ),
-            agy::Provider::Agy => self.start(
-                agy::Provider::Agy,
-                &["--conversation", &agent.session],
-                &agent.id,
-                &agent.name,
-                &agent.claude_dir,
-                Some(&agent.cwd),
-            ),
+            agy::Provider::Agy => {
+                // Park any previous live agy conversation before restoring or spawning this one.
+                self.park_embed(false);
+                let key = (agent.claude_dir.clone(), agent.id.clone());
+                if let Some(mut parked) = self.agy_embeds.remove(&key) {
+                    parked.pump();
+                    if parked.ended.is_none() {
+                        parked.name = agent.name.clone();
+                        parked.resize(self.room.height, self.room.width);
+                        parked.focus(true);
+                        self.embed = Some(parked);
+                        return None;
+                    }
+                }
+                self.start(
+                    agy::Provider::Agy,
+                    &["--conversation", &agent.session],
+                    &agent.id,
+                    &agent.name,
+                    &agent.claude_dir,
+                    Some(&agent.cwd),
+                )
+            }
         }
     }
 
     /// `claude <args>` or `agy <args>` in the account of `dir`, in a terminal of its own where
-    /// the last frame left room for it. The one open before ends first: only its terminal, the
-    /// session goes on.
+    /// the last frame left room for it. Live `agy` conversations are parked instead of killed.
     fn start(
         &mut self,
         provider: agy::Provider,
@@ -1473,10 +1538,13 @@ impl App {
         dir: &Path,
         cwd: Option<&Path>,
     ) -> Option<String> {
-        self.embed = None;
+        self.park_embed(false);
         let size = (self.room.height, self.room.width);
         match (self.attach)(provider, args, id, name, dir, cwd, size) {
-            Ok(embed) => {
+            Ok(mut embed) => {
+                if embed.dir.as_os_str().is_empty() {
+                    embed.dir = dir.to_path_buf();
+                }
                 self.embed = Some(embed);
                 None
             }
@@ -1512,7 +1580,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|embed| Some(&embed.id) != id.as_ref());
             if other {
-                self.embed = None;
+                self.park_embed(false);
             }
             return other;
         }
@@ -1594,6 +1662,18 @@ impl App {
         }
         for tab in ended {
             self.terms.remove(&tab);
+        }
+        // Keep parked `agy` conversations drained so their ConPTY/PTY output pipe never fills up
+        // and stalls a running turn in the background.
+        let mut parked_ended = Vec::new();
+        for (key, pane) in &mut self.agy_embeds {
+            pane.pump();
+            if pane.ended.is_some() {
+                parked_ended.push(key.clone());
+            }
+        }
+        for key in parked_ended {
+            self.agy_embeds.remove(&key);
         }
         let Some(embed) = self.embed.as_mut() else {
             return changed;
@@ -1753,6 +1833,9 @@ impl App {
             && (armed.id.as_str(), armed.name.as_str()) == (agent.id.as_str(), agent.name.as_str())
             && armed.at.elapsed() < ARM
         {
+            if matches!(armed.target, agents::Stop::AgyArchive { .. }) {
+                self.close_agy_embed(&agent.claude_dir, &agent.id);
+            }
             self.dying = armed.dead;
             return Next::Stop(armed.target);
         }
@@ -2114,6 +2197,7 @@ impl App {
 
     /// What a key does to the app; what needs the terminal or the disk is left for the loop.
     fn press(&mut self, key: KeyEvent) -> Next {
+        let key = normalize_key(key);
         // While the agent has the keys, or a terminal tab, they are all its own, Ctrl+C and Esc
         // included; only Ctrl+Z, which leaves a `claude attach` anywhere, and Ctrl+], come back
         // to deck.
@@ -2253,9 +2337,17 @@ impl App {
             // On the wide screen, it stays closed until the selection moves on.
             KeyCode::Esc if self.embed.is_some() => {
                 self.follow.1 = None;
-                if let Some(embed) = self.embed.take() {
-                    self.message = Some(format!("{} fechado; a sessão segue rodando", embed.name));
-                }
+                let name = self
+                    .embed
+                    .as_ref()
+                    .map(|embed| embed.name.clone())
+                    .unwrap_or_default();
+                let parked = self.park_embed(true);
+                self.message = Some(if parked {
+                    format!("{name} em segundo plano; a conversa segue rodando")
+                } else {
+                    format!("{name} fechado; a sessão segue rodando")
+                });
             }
             _ => return self.fleet_key(key),
         }
@@ -3532,6 +3624,10 @@ fn main() -> io::Result<()> {
         };
     let mut app = App::new(Saved { dir: saved::dir() }, chosen);
     app.accounts = fleet::Account::of_sources(&sources);
+    app.agents.together = app
+        .saved
+        .together_saved()
+        .unwrap_or_else(|| ui::fleet::mixed_providers(&app.accounts));
     let mut scanner = Scanner::with_sources(sources);
     if let Some(mode) = link_mode.filter(|_| !print) {
         app.saved.save_links(mode).map_err(io::Error::other)?;
@@ -3593,10 +3689,184 @@ fn main() -> io::Result<()> {
             app.updating = Some(receive);
         }
     }
-    let mut terminal = ratatui::init();
+    let mut terminal = init_terminal()?;
     let result = run(&mut terminal, scanner, &mut app);
-    ratatui::restore();
+    restore_terminal();
     result
+}
+
+/// Strips `CONTROL | ALT` from characters composed with Windows `AltGr` (Right Alt), such as `ç`,
+/// `é`, `É`, and ABNT2 punctuation (`/` / `?`), so every text field, filter, and embedded terminal
+/// receives the character plainly instead of discarding it or prefixing it with ESC.
+fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    if let KeyCode::Char(c) = key.code {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let altgr = (ctrl && alt && (!c.is_ascii() || (cfg!(windows) && c.is_ascii_punctuation())))
+            || (cfg!(windows) && alt && !ctrl && !c.is_ascii());
+        if altgr {
+            key.modifiers
+                .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        }
+    }
+    key
+}
+
+/// Terminal backed by `SyncBackend` so every frame is emitted atomically inside DEC Mode 2026
+/// synchronized output with the hardware cursor hidden before cell diffs and positioned *before*
+/// being shown — eliminating cursor flicker over animated spinners (`1 trabalhando`, embedded
+/// `claude` / `agy` panes) and while typing.
+type Screen = Terminal<SyncBackend<io::Stdout>>;
+
+/// Shared in-memory byte buffer fed to `CrosstermBackend` so `Backend::draw` / `clear_region`
+/// never flush mid-frame to the OS terminal pipe.
+#[derive(Clone, Default)]
+struct FrameBuf(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl Write for FrameBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct SyncBackend<W: Write> {
+    inner: CrosstermBackend<FrameBuf>,
+    buf: FrameBuf,
+    out: W,
+    in_frame: bool,
+    want_show: bool,
+    want_pos: Option<Position>,
+    was_shown: bool,
+    last_pos: Option<Position>,
+}
+
+impl<W: Write> SyncBackend<W> {
+    fn new(out: W) -> Self {
+        let buf = FrameBuf(std::rc::Rc::new(std::cell::RefCell::new(
+            Vec::with_capacity(64 * 1024),
+        )));
+        Self {
+            inner: CrosstermBackend::new(buf.clone()),
+            buf,
+            out,
+            in_frame: false,
+            want_show: false,
+            want_pos: None,
+            was_shown: true,
+            last_pos: None,
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        if !self.in_frame {
+            let mut buf = self.buf.0.borrow_mut();
+            // DEC Mode 2026 (Synchronized Output) + Hide Cursor before any cell diff or clear.
+            buf.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
+            self.in_frame = true;
+        }
+    }
+}
+
+impl<W: Write> Backend for SyncBackend<W> {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        let mut iter = content.peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+        self.begin_frame();
+        self.inner.draw(iter)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.want_show = false;
+        self.want_pos = None;
+        Ok(())
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.want_show = true;
+        Ok(())
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.want_pos = Some(position.into());
+        Ok(())
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.clear_region(ClearType::All)
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.begin_frame();
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let cursor_changed =
+            self.want_show != self.was_shown || (self.want_show && self.want_pos != self.last_pos);
+        if !self.in_frame && !cursor_changed {
+            return Ok(());
+        }
+        self.begin_frame();
+        {
+            let mut buf = self.buf.0.borrow_mut();
+            if self.want_show {
+                // Always position the cursor *before* showing it so it never flashes at the last
+                // updated cell (like `1 trabalhando` or a spinner inside Claude / `agy`).
+                if let Some(pos) = self.want_pos {
+                    write!(buf, "\x1b[{};{}H", pos.y + 1, pos.x + 1)?;
+                }
+                buf.extend_from_slice(b"\x1b[?25h");
+            }
+            buf.extend_from_slice(b"\x1b[?2026l");
+            self.out.write_all(&buf)?;
+            buf.clear();
+        }
+        self.out.flush()?;
+        self.in_frame = false;
+        self.was_shown = self.want_show;
+        self.last_pos = self.want_pos;
+        Ok(())
+    }
+}
+
+fn init_terminal() -> io::Result<Screen> {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
+    enable_raw_mode()?;
+    ratatui::crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+    Terminal::new(SyncBackend::new(io::stdout()))
+}
+
+fn restore_terminal() {
+    let _ = ratatui::crossterm::execute!(io::stdout(), EndSynchronizedUpdate, Show);
+    ratatui::restore();
 }
 
 /// `deck update`: deck's newest version, downloaded from its release or built from its
@@ -3641,7 +3911,7 @@ impl Drop for MouseCapture {
     }
 }
 
-fn run(terminal: &mut DefaultTerminal, mut scanner: Scanner, app: &mut App) -> io::Result<()> {
+fn run(terminal: &mut Screen, mut scanner: Scanner, app: &mut App) -> io::Result<()> {
     let _mouse = MouseCapture::enable()?;
     // The disk and the processes read on a thread of their own: a scan takes tens of
     // milliseconds, which the keys and the agent's terminal would otherwise wait at every RESCAN.
@@ -3690,7 +3960,11 @@ fn run(terminal: &mut DefaultTerminal, mut scanner: Scanner, app: &mut App) -> i
         }
         // An agent's terminal changes many times a second, shown at a terminal's 60 frames; a key
         // wakes the loop at once anyway.
-        let wait = if app.pane().is_some() { 16 } else { 150 };
+        let wait = if app.pane().is_some() || !app.agy_embeds.is_empty() {
+            16
+        } else {
+            150
+        };
         if event::poll(Duration::from_millis(wait))? {
             draw = true;
             let next = match event::read()? {
@@ -5546,6 +5820,204 @@ mod tests {
                 && said.contains(&agy_session.id),
             "{said}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_agy_conversations_parks_the_previous_one_instead_of_killing_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SPAWNS: AtomicUsize = AtomicUsize::new(0);
+        SPAWNS.store(0, Ordering::SeqCst);
+
+        let dir = scratch("agy-park");
+        let agy_dir = dir.join("antigravity-cli");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let mut app = open(&dir);
+        app.accounts = fleet::Account::of_sources(&[(agy_dir.clone(), agy::Provider::Agy)]);
+        let mut a = scan::Agent::made_up(
+            "aaaaaaaa-1111-2222-3333-444444444444",
+            "Conversa A",
+            Activity::Working,
+        );
+        a.provider = agy::Provider::Agy;
+        a.claude_dir = agy_dir.clone();
+        a.cwd = dir.clone();
+        let mut b = scan::Agent::made_up(
+            "bbbbbbbb-1111-2222-3333-444444444444",
+            "Conversa B",
+            Activity::Working,
+        );
+        b.provider = agy::Provider::Agy;
+        b.claude_dir = agy_dir.clone();
+        b.cwd = dir.clone();
+        app.set(Snapshot {
+            sessions: vec![a.clone(), b.clone()],
+            ..Snapshot::default()
+        });
+        app.attach = |provider, _args, id, name, dir, _cwd, size| {
+            SPAWNS.fetch_add(1, Ordering::SeqCst);
+            #[cfg(windows)]
+            let cmd = {
+                let mut c = portable_pty::CommandBuilder::new("cmd");
+                c.args(["/C", &format!("echo live-{id} & ping -n 30 127.0.0.1 >nul")]);
+                c
+            };
+            #[cfg(not(windows))]
+            let cmd = {
+                let mut c = portable_pty::CommandBuilder::new("sh");
+                c.args(["-c", &format!("echo live-{id}; sleep 30")]);
+                c
+            };
+            let mut embed = embed::Embed::spawn(cmd, id, name, size)?;
+            embed.provider = provider;
+            embed.dir = dir.to_path_buf();
+            Ok(embed)
+        };
+
+        press(&mut app, KeyCode::Char('1'));
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+        // Open A via Enter.
+        app.picked = Some(Pick::Session(agy_dir.clone(), a.id.clone()));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(SPAWNS.load(Ordering::SeqCst), 1);
+        assert_eq!(app.embed.as_ref().unwrap().id, a.id);
+
+        // Leave A (Ctrl+Z) and open B (Enter): A must be parked alive, NOT killed.
+        app.press(ctrl('z'));
+        app.picked = Some(Pick::Session(agy_dir.clone(), b.id.clone()));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(SPAWNS.load(Ordering::SeqCst), 2);
+        assert_eq!(app.embed.as_ref().unwrap().id, b.id);
+        assert!(
+            app.agy_embeds
+                .contains_key(&(agy_dir.clone(), a.id.clone())),
+            "conversation A should stay parked alive"
+        );
+
+        // Switch back to A: reuses the exact same live Embed (SPAWNS stays 2) and parks B.
+        app.press(ctrl('z'));
+        app.picked = Some(Pick::Session(agy_dir.clone(), a.id.clone()));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(SPAWNS.load(Ordering::SeqCst), 2, "must reuse parked A");
+        assert_eq!(app.embed.as_ref().unwrap().id, a.id);
+        assert!(
+            app.agy_embeds
+                .contains_key(&(agy_dir.clone(), b.id.clone())),
+            "conversation B should now be parked alive"
+        );
+
+        // Esc parks A in background instead of killing it.
+        app.press(ctrl('z'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.embed.is_none());
+        assert!(
+            app.agy_embeds
+                .contains_key(&(agy_dir.clone(), a.id.clone()))
+        );
+        assert!(
+            app.message
+                .as_deref()
+                .is_some_and(|m| m.contains("segundo plano")),
+            "{:?}",
+            app.message
+        );
+
+        // Ctrl+X twice on A stops/archives it and removes its parked embed.
+        assert_eq!(app.press(ctrl('x')), Next::Draw);
+        let next = app.press(ctrl('x'));
+        assert!(matches!(next, Next::Stop(agents::Stop::AgyArchive { .. })));
+        assert!(!app.agy_embeds.contains_key(&(agy_dir.clone(), a.id)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_backend_wraps_synchronized_update_hides_cursor_before_diff_and_moves_before_show() {
+        let mut terminal = Terminal::with_options(
+            SyncBackend::new(Vec::<u8>::new()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 4)),
+            },
+        )
+        .unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::text::Line::from("1 trabalhando"),
+                    Rect::new(0, 0, 20, 1),
+                );
+                frame.set_cursor_position((5, 2));
+            })
+            .unwrap();
+        let seq = String::from_utf8(std::mem::take(&mut terminal.backend_mut().out)).unwrap();
+        let begin = seq.find("\x1b[?2026h").expect("BeginSynchronizedUpdate");
+        let hide = seq.find("\x1b[?25l").expect("Hide before draw");
+        let move_cursor = seq.find("\x1b[3;6H").expect("MoveTo(5, 2)");
+        let show = seq.find("\x1b[?25h").expect("Show after MoveTo");
+        let end = seq.find("\x1b[?2026l").expect("EndSynchronizedUpdate");
+        assert!(
+            begin < hide && hide < move_cursor && move_cursor < show && show < end,
+            "unexpected frame order: {seq:?}"
+        );
+        if let Some(text) = seq.find("1 trabalhando") {
+            assert!(
+                hide < text && text < move_cursor,
+                "diff outside hide/move: {seq:?}"
+            );
+        }
+
+        // Without cursor requested, Show is never emitted.
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::text::Line::from("2 trabalhando"),
+                    Rect::new(0, 0, 20, 1),
+                );
+            })
+            .unwrap();
+        let seq2 = String::from_utf8(std::mem::take(&mut terminal.backend_mut().out)).unwrap();
+        assert!(seq2.starts_with("\x1b[?2026h\x1b[?25l"), "{seq2:?}");
+        assert!(!seq2.contains("\x1b[?25h"), "unexpected Show: {seq2:?}");
+        assert!(seq2.ends_with("\x1b[?2026l"), "{seq2:?}");
+
+        // Identical frame with unchanged cursor emits zero bytes (no needless redraw/blink reset).
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::text::Line::from("2 trabalhando"),
+                    Rect::new(0, 0, 20, 1),
+                );
+            })
+            .unwrap();
+        assert!(terminal.backend().out.is_empty());
+    }
+
+    #[test]
+    fn altgr_composed_characters_work_in_deck_fields_and_preserve_real_shortcuts() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let dir = scratch("altgr-input");
+        let mut app = open(&dir);
+        fleet(&mut app);
+        press(&mut app, KeyCode::Char('1'));
+        // Open new-session prompt and type accented characters using Windows AltGr modifiers.
+        press(&mut app, KeyCode::Char(' '));
+        app.press(KeyEvent::new(KeyCode::Char('é'), altgr));
+        app.press(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.press(KeyEvent::new(KeyCode::Char('ç'), altgr));
+        app.press(KeyEvent::new(
+            KeyCode::Char('É'),
+            altgr | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(
+            app.agents.draft.as_ref().unwrap().prompt.text,
+            "é çÉ",
+            "AltGr composed characters must insert into deck's text fields"
+        );
+        // Real Ctrl+A / Alt+B shortcuts still keep their modifiers intact.
+        let ctrl_a = normalize_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(ctrl_a.modifiers, KeyModifiers::CONTROL);
+        let alt_b = normalize_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(alt_b.modifiers, KeyModifiers::ALT);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

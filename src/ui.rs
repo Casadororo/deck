@@ -1759,6 +1759,9 @@ struct Item {
     /// How far in its line starts: inside its section.
     indent: usize,
     icon: Span<'static>,
+    /// Optional inline prefix right before the name (e.g. `agy ` when Claude and `agy` share a
+    /// list), so it never reserves a dedicated blank column on sessions that do not need it.
+    prefix: Option<Span<'static>>,
     name: Span<'static>,
     /// What it asks you or does.
     what: Option<Span<'static>>,
@@ -1896,11 +1899,12 @@ fn widths(items: &[Item], cells: &[Cell], width: usize) -> Widths {
         .iter()
         .map(|item| {
             // A name being written takes the room it needs, and one more for the cursor.
+            let prefix = item.prefix.as_ref().map_or(0, Span::width);
             let name = match &item.editing {
                 Some((Cell::Name, field)) => field.text.width() + 1,
                 _ => item.name.width(),
             };
-            name + item.indent
+            prefix + name + item.indent
         })
         .max()
         .unwrap_or(0);
@@ -1988,6 +1992,9 @@ fn stacked(item: &Item, width: usize, p: &Palette) -> Text<'static> {
         item.icon.clone(),
         Span::raw(" "),
     ];
+    if let Some(prefix) = &item.prefix {
+        lead.push(prefix.clone());
+    }
     if let Some((cell, field)) = &item.editing {
         let mut lines = vec![];
         let room = width.saturating_sub(spans_width(&lead));
@@ -2063,13 +2070,20 @@ fn one_line(item: &Item, cells: &[Cell], w: &Widths, width: usize, p: &Palette) 
         for (at, cell) in shown.iter().enumerate() {
             let next = shown.get(at + 1);
             match cell {
-                // Its level's indent comes out of its name.
-                Cell::Name => spans.extend(item.cell(
-                    Cell::Name,
-                    vec![item.name.clone()],
-                    w.name.saturating_sub(item.indent),
-                    p,
-                )),
+                // Its level's indent and any inline prefix come out of its name room.
+                Cell::Name => {
+                    let room = w.name.saturating_sub(item.indent);
+                    let pw = item.prefix.as_ref().map_or(0, Span::width);
+                    if let Some(prefix) = &item.prefix {
+                        spans.push(prefix.clone());
+                    }
+                    spans.extend(item.cell(
+                        Cell::Name,
+                        vec![item.name.clone()],
+                        room.saturating_sub(pw),
+                        p,
+                    ));
+                }
                 Cell::What => spans.extend(item.cell(
                     Cell::What,
                     item.what.clone().into_iter().collect(),
@@ -2129,6 +2143,9 @@ fn two_lines(item: &Item, width: usize, p: &Palette) -> Text<'static> {
         item.icon.clone(),
         Span::raw(" "),
     ];
+    if let Some(prefix) = &item.prefix {
+        first.push(prefix.clone());
+    }
     let room = width.saturating_sub(spans_width(&first) + age.width());
     first.extend(item.cell(Cell::Name, vec![item.name.clone()], room, p));
     first.push(Span::styled(age, p.muted()));
@@ -4448,6 +4465,38 @@ pub(crate) mod tests {
             assert!(text.contains(expected), "{expected:?} missing in\n{text}");
         }
 
+        // When Claude and agy coexist on the same PC, sessions unify by repository with an inline
+        // `agy ` prefix and no extra column gap on Claude lines.
+        let one_claude_and_agy = vec![accounts[0].clone(), accounts[2].clone()];
+        let mixed_snap = Snapshot {
+            sessions: snap
+                .sessions
+                .iter()
+                .filter(|s| s.claude_dir == accounts[0].dir || s.claude_dir == accounts[2].dir)
+                .cloned()
+                .collect(),
+            prs: snap.prs.clone(),
+            now: snap.now,
+        };
+        let unified = fleet::Agents {
+            together: true,
+            ..fleet::Agents::default()
+        };
+        let mixed_text = screen(
+            &agents_view(&mixed_snap, &one_claude_and_agy, &unified, None),
+            (140, 36),
+        );
+        // Claude sessions sit flush against their icon (no wasted account column gap).
+        assert!(
+            mixed_text.contains("◆ boleto vencido"),
+            "Claude session should not be indented by an account column:\n{mixed_text}"
+        );
+        // agy sessions carry an inline `agy ` prefix right before their name.
+        assert!(
+            mixed_text.contains("⠋ agy Integração Gemini"),
+            "agy session should carry inline `agy ` prefix:\n{mixed_text}"
+        );
+
         // Split view on the agy account and session shows agy / agy agentview wording.
         let agy_acct_pick = fleet::Pick::Account(agy_dir.clone());
         let mut split = fleet_view(&snap, &accounts, Some(&agy_acct_pick));
@@ -5188,14 +5237,14 @@ pub(crate) mod tests {
             }),
             as_of: NOW - 20,
         });
-        mixed_accounts = vec![mixed_accounts[0].clone(), mixed_accounts[1].clone(), agy];
+        mixed_accounts = vec![mixed_accounts[0].clone(), agy];
         mixed_snap
             .sessions
-            .retain(|s| s.claude_dir != std::path::Path::new("/home/ana/.claude-3"));
+            .retain(|s| s.claude_dir == mixed_accounts[0].dir);
         let mut agy_work = Agent::made_up("3ab36954", "Integração agy / Gemini", Activity::Working);
         agy_work.provider = crate::agy::Provider::Agy;
         agy_work.claude_dir = agy_dir.clone();
-        agy_work.cwd = PathBuf::from("/home/ana/code/deck");
+        agy_work.cwd = PathBuf::from("/home/ana/code/billing");
         agy_work.model = Some("gemini-4-neon".into());
         agy_work.effort = Some("xhigh".into());
         agy_work.tokens = Some(48_000);
@@ -5222,20 +5271,24 @@ pub(crate) mod tests {
         mixed_snap.sessions.push(agy_wait);
 
         let agy_pick = fleet::Pick::Session(agy_dir, "3ab36954".into());
-        let mut shown = fleet_view(&mixed_snap, &mixed_accounts, Some(&agy_pick));
+        let mixed_agents = fleet::Agents {
+            together: true,
+            ..fleet::Agents::default()
+        };
+        let mut shown = agents_view(&mixed_snap, &mixed_accounts, &mixed_agents, Some(&agy_pick));
         (shown.palette, shown.keys) = (tokyo, own());
         picture("agents-agy-140x36", &shown, (140, 36), dir.as_deref());
 
         let agy_draft = fleet::Draft {
             prompt: crate::field::Field::new("Adicionar suporte a filtros de workspace no agy"),
             folders: [
-                "/home/ana/code/deck",
-                "/home/ana/code/portal",
                 "/home/ana/code/billing",
+                "/home/ana/code/portal",
+                "/home/ana/code/deck",
             ]
             .map(PathBuf::from)
             .to_vec(),
-            account: Some(2),
+            account: Some(1),
             model: 0,
             effort: 4,
             field: 3,
@@ -5243,6 +5296,7 @@ pub(crate) mod tests {
             ..fleet::Draft::default()
         };
         let agy_agents = fleet::Agents {
+            together: true,
             draft: Some(agy_draft),
             ..fleet::Agents::default()
         };

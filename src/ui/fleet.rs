@@ -515,15 +515,28 @@ pub fn sessions<'a>(accounts: &[Account], all: &'a [Agent]) -> Vec<&'a Agent> {
     list
 }
 
+/// Whether this machine has both Claude Code and Antigravity (`agy`) accounts, in which case deck
+/// defaults to a unified per-repository list with inline `agy ` prefixes instead of a padded
+/// account column.
+pub fn mixed_providers(accounts: &[Account]) -> bool {
+    accounts.iter().any(|a| a.provider == Provider::Claude)
+        && accounts.iter().any(|a| a.provider == Provider::Agy)
+}
+
 /// The repository a session works in, its worktree's when it is in one: its name and its folder.
 pub fn repository(cwd: &Path) -> (String, String) {
     let text = cwd.to_string_lossy();
-    let folder = text
+    let mut folder = text
         .split_once("/.claude/worktrees/")
         .or_else(|| text.split_once("\\.claude\\worktrees\\"))
         .map_or(text.as_ref(), |(repository, _)| repository)
         .trim_end_matches(['/', '\\'])
         .to_string();
+    // Normalize Windows drive letter casing (`c:\...` -> `C:\...`) so Claude and agy sessions in
+    // the same folder always group together.
+    if folder.as_bytes().get(1) == Some(&b':') && folder.as_bytes()[0].is_ascii_lowercase() {
+        folder.replace_range(0..1, &folder[0..1].to_ascii_uppercase());
+    }
     let name = folder
         .rsplit(['/', '\\'])
         .next()
@@ -1184,8 +1197,30 @@ fn session_item(view: &View, session: &Agent, facts: &[Column], spin: &str) -> I
             Column::Name | Column::What | Column::Edge | Column::Age => Span::raw(""),
         })
         .collect();
+    let mixed = mixed_providers(view.accounts);
+    let in_mixed = view.agents.together || group_of(view.agents, &session.id).is_some();
+    let claude_accounts = view
+        .accounts
+        .iter()
+        .filter(|account| account.provider == Provider::Claude)
+        .count();
+    let prefix = if mixed && in_mixed && (session.provider == Provider::Agy || claude_accounts > 1)
+    {
+        view.accounts
+            .iter()
+            .find(|account| account.dir == session.claude_dir)
+            .map(|account| {
+                Span::styled(
+                    format!("{} ", account.label),
+                    Style::new().fg(tint(view.accounts, &account.dir, p)).bold(),
+                )
+            })
+    } else {
+        None
+    };
     Item {
         icon,
+        prefix,
         name: Span::styled(name, style),
         what: (!what.is_empty()).then(|| Span::styled(what, what_style)),
         facts,
@@ -1699,6 +1734,15 @@ pub(super) fn body(view: &View, spin: &str, width: usize, one: bool) -> Body {
         head.extend(cards(view, width, spin));
         head_spots.extend(card_spots(view, width));
         head.push(Line::from(""));
+    } else if compact && view.agents.together {
+        for (row, account) in view.accounts.iter().enumerate() {
+            head.push(account_line(view, account, true, width));
+            head_spots.push((
+                Rect::new(0, row as u16, width as u16, 1),
+                Spot::Pick(Pick::Account(account.dir.clone())),
+            ));
+        }
+        head.push(Line::from(""));
     }
     let (lines, chips) = filters(view, width);
     let y = head.len() as u16;
@@ -1726,7 +1770,9 @@ pub(super) fn body(view: &View, spin: &str, width: usize, one: bool) -> Body {
         .collect();
     // The columns chosen, in their order; the folder leaves a narrow line first, then the tokens,
     // the effort, the model and the PR. Beside the session's pane, whose details say them, the
-    // model, effort, tokens, PR and folder do not show.
+    // model, effort, tokens, PR and folder do not show. When Claude and `agy` coexist, the inline
+    // prefix replaces the padded `Column::Account` column so Claude sessions stay flush left.
+    let mixed = mixed_providers(view.accounts);
     let on: Vec<Column> = view
         .agents
         .columns
@@ -1735,8 +1781,9 @@ pub(super) fn body(view: &View, spin: &str, width: usize, one: bool) -> Body {
         // Whose a session is shows where the accounts are together, and in your groups.
         .filter(|(column, _)| {
             *column != Column::Account
-                || view.agents.together
-                || (listed.iter()).any(|s| group_of(view.agents, &s.id).is_some())
+                || (!mixed
+                    && (view.agents.together
+                        || (listed.iter()).any(|s| group_of(view.agents, &s.id).is_some())))
         })
         .map(|(column, _)| *column)
         .filter(|column| !one || matches!(column, Column::Name | Column::What | Column::Edge))
