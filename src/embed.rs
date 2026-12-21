@@ -567,6 +567,36 @@ mod tests {
         assert!(encode_mouse(moved, none, (0, 0), Mode::ButtonMotion, Encoding::Sgr).is_empty());
     }
 
+    #[test]
+    fn runs_a_program_in_a_pty_and_reads_its_screen() {
+        use std::time::{Duration, Instant};
+        #[cfg(windows)]
+        let command = {
+            let mut cmd = CommandBuilder::new("cmd");
+            cmd.args(["/C", "echo deck-pty-ok"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let mut sh = CommandBuilder::new("sh");
+            sh.args(["-c", "echo deck-pty-ok"]);
+            sh
+        };
+        let mut embed = Embed::spawn(command, "pty-test", "pty-test", (12, 40)).unwrap();
+        let start = Instant::now();
+        while !embed.screen().contents().contains("deck-pty-ok")
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            embed.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            embed.screen().contents().contains("deck-pty-ok"),
+            "screen was: {:?}",
+            embed.screen().contents()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn shows_what_a_program_writes_and_answers_what_it_asks() {

@@ -3211,16 +3211,27 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 
 /// A path under $HOME (or %USERPROFILE% on Windows), written from `~`.
 pub fn tilde(path: &str) -> String {
+    let clean = path.strip_prefix(r"\\?\").unwrap_or(path);
     match crate::agy::home_dir() {
         Some(home) => {
             let home = home.to_string_lossy();
-            if !home.is_empty() && path.starts_with(home.as_ref()) {
-                format!("~{}", &path[home.len()..])
+            let home = home.strip_prefix(r"\\?\").unwrap_or(&home);
+            if home.is_empty() {
+                return clean.to_string();
+            }
+            if let Some(rest) = clean.strip_prefix(home) {
+                format!("~{rest}")
+            } else if cfg!(windows)
+                && clean.len() >= home.len()
+                && clean.is_char_boundary(home.len())
+                && clean[..home.len()].eq_ignore_ascii_case(home)
+            {
+                format!("~{}", &clean[home.len()..])
             } else {
-                path.to_string()
+                clean.to_string()
             }
         }
-        None => path.to_string(),
+        None => clean.to_string(),
     }
 }
 

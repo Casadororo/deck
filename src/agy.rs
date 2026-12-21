@@ -76,6 +76,25 @@ pub fn model_detail(model: &str) -> &'static str {
     }
 }
 
+/// Strips the Windows extended-length verbatim prefix (`\\?\C:\...`) returned by
+/// `fs::canonicalize`, leaving normal drive paths clean for display, `tilde()`, and child
+/// environment variables.
+pub fn clean_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(rest);
+            }
+            if let Some(unc) = rest.strip_prefix("UNC\\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+        }
+    }
+    path
+}
+
 /// The user's home directory, checking `HOME` first (so Unix and test overrides work) and
 /// `USERPROFILE` on Windows.
 pub fn home_dir() -> Option<PathBuf> {
@@ -133,7 +152,7 @@ pub fn dirs() -> Vec<PathBuf> {
     }
     let mut unique: Vec<PathBuf> = Vec::new();
     for dir in candidates {
-        let real = dir.canonicalize().unwrap_or(dir);
+        let real = clean_path(dir.canonicalize().unwrap_or(dir));
         if !unique.contains(&real) {
             unique.push(real);
         }
@@ -531,6 +550,13 @@ fn spawn_background(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().map_err(|e| format!("agy: {e}"))?;
     let deadline = Instant::now() + Duration::from_millis(500);

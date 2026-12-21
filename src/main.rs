@@ -1038,18 +1038,17 @@ impl App {
             ui::Tab::Vitals => portable_pty::CommandBuilder::new(self.vitals.as_ref()?),
             ui::Tab::Term { command, .. } => {
                 #[cfg(windows)]
-                let mut shell = {
+                let shell = {
                     let mut cmd = portable_pty::CommandBuilder::new("cmd");
                     cmd.args(["/C", command]);
                     cmd
                 };
                 #[cfg(not(windows))]
-                let mut shell = {
+                let shell = {
                     let mut sh = portable_pty::CommandBuilder::new("sh");
                     sh.args(["-c", command]);
                     sh
                 };
-                let _ = &mut shell;
                 shell
             }
             _ => return None,
@@ -3917,7 +3916,7 @@ fn claude_dirs() -> Vec<PathBuf> {
     }
     let mut unique: Vec<PathBuf> = Vec::new();
     for dir in dirs {
-        let real = dir.canonicalize().unwrap_or(dir);
+        let real = agy::clean_path(dir.canonicalize().unwrap_or(dir));
         if !unique.contains(&real) {
             unique.push(real);
         }
