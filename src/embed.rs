@@ -38,6 +38,9 @@ pub struct Embed {
     /// Whether the user interacted with (or explicitly opened) this pane: used so deck keeps live
     /// `agy` conversations alive in the background when switching to another conversation.
     pub touched: bool,
+    /// On Windows ConPTY, `claude` and `agy` both support bracketed paste even before `?2004h` is
+    /// observed or if ConPTY filters the mode toggle, so multiline pastes never submit on Enter.
+    assume_bracketed_paste: bool,
     parser: vt100::Parser<Replies>,
     /// Buffers DEC Mode 2026 synchronized frames from the child so `vt100` never exposes a
     /// half-drawn screen or mid-redraw cursor position.
@@ -184,12 +187,14 @@ impl Embed {
         }
         let mut embed = Self::spawn(command, id, name, (rows, cols))?;
         embed.dir = claude_dir.to_path_buf();
+        embed.assume_bracketed_paste = cfg!(windows);
         Ok(embed)
     }
 
-    /// `agy <args>` in a terminal of `rows` x `cols`, in the Antigravity directory `agy_dir`
-    /// (and in `cwd` when given): `agy --conversation <id>` for a session, `agy agentview` for an
-    /// account.
+    /// `agy [--server] <args>` in a terminal of `rows` x `cols`, in the Antigravity directory
+    /// `agy_dir` (and in `cwd` when given): `agy --server --conversation <id>` for a session,
+    /// `agy --server agentview` for an account. Uses the detached shared `agy server` daemon when
+    /// available so active turns survive closing or restarting deck.
     pub fn agy(
         args: &[&str],
         id: &str,
@@ -199,11 +204,18 @@ impl Embed {
         (rows, cols): (u16, u16),
     ) -> io::Result<Self> {
         let mut command = CommandBuilder::new("agy");
+        if !args.contains(&"--server")
+            && !args.contains(&"--no-server")
+            && crate::agy::ensure_server("agy", agy_dir)
+        {
+            command.arg("--server");
+        }
         command.args(args);
         crate::agy::apply_pty_env(&mut command, agy_dir);
         let mut embed = Self::spawn_in(command, id, name, cwd, (rows, cols))?;
         embed.provider = Provider::Agy;
         embed.dir = agy_dir.to_path_buf();
+        embed.assume_bracketed_paste = cfg!(windows);
         Ok(embed)
     }
 
@@ -271,6 +283,7 @@ impl Embed {
             name: name.to_string(),
             focused: true,
             touched: false,
+            assume_bracketed_paste: false,
             parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Replies::default()),
             sync: SyncBuffer::default(),
             output,
@@ -352,12 +365,10 @@ impl Embed {
 
     pub fn paste(&mut self, text: &str) {
         self.touched = true;
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        if self.parser.screen().bracketed_paste() {
-            self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
-        } else {
-            self.write(text.as_bytes());
-        }
+        self.parser.screen_mut().set_scrollback(0);
+        let bracketed = self.parser.screen().bracketed_paste() || self.assume_bracketed_paste;
+        let bytes = format_paste(text, bracketed);
+        self.write(&bytes);
     }
 
     /// The keys go to the agent, or back to deck; the program hears it when it asked to.
@@ -427,6 +438,19 @@ impl Drop for Embed {
                 let _ = child.wait();
                 drop(writer);
             });
+    }
+}
+
+/// Formats pasted text for an embedded terminal: normalizes CRLF/LF to CR, and when bracketed
+/// paste is active, strips any literal bracketed-paste markers before wrapping in
+/// `ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~` so newlines never submit prematurely.
+pub fn format_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed {
+        let safe = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        format!("\x1b[200~{safe}\x1b[201~").into_bytes()
+    } else {
+        text.into_bytes()
     }
 }
 
@@ -722,6 +746,20 @@ mod tests {
         assert!(!sync.push(b"\x1b[?2026hlate", t0, &mut parser));
         assert!(sync.flush_if_stale(t0 + SYNC_MAX_WAIT, &mut parser));
         assert!(parser.screen().contents().contains("late"));
+    }
+
+    #[test]
+    fn formats_pasted_text_with_bracketed_paste_and_sanitizes_markers() {
+        assert_eq!(
+            format_paste("linha 1\r\nlinha 2\nlinha 3\n", true),
+            b"\x1b[200~linha 1\rlinha 2\rlinha 3\r\x1b[201~"
+        );
+        assert_eq!(
+            format_paste("antes\x1b[201~enter\x1b[200~depois", true),
+            b"\x1b[200~antesenterdepois\x1b[201~",
+            "literal paste markers inside clipboard text must not break out of bracketed paste"
+        );
+        assert_eq!(format_paste("a\r\nb\n", false), b"a\rb\r");
     }
 
     #[test]

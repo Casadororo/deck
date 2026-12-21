@@ -821,6 +821,38 @@ mod tests {
             std::fs::read_to_string(&output).unwrap(),
             "--conversation\n11111111-2222-3333-4444-555555555555\n-p\ncontinue\n"
         );
+
+        // When the shared cli-server is reachable, deck prepends `--server` so active turns
+        // survive closing or restarting deck.
+        let shared = dir.join("shared-account");
+        std::fs::create_dir_all(shared.join("daemon")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            shared.join("daemon").join("cli-server.json"),
+            serde_json::json!({
+                "pid": std::process::id(),
+                "port": port,
+                "csrfToken": "tok-shared"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let new_shared = Session::New {
+            provider: Provider::Agy,
+            dir: shared.clone(),
+            cwd: dir.clone(),
+            model: "gemini-4-neon".into(),
+            effort: None,
+            prompt: "Oi".into(),
+        };
+        assert!(new_shared.run_with("claude", agy).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "--server\n-p\nOi\n--model\ngemini-4-neon\n"
+        );
+        drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

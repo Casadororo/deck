@@ -17,7 +17,7 @@ mod theme;
 mod ui;
 mod update;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1598,6 +1598,18 @@ impl App {
             embed.focus(false);
         }
         true
+    }
+
+    /// Whether pasting text makes sense right now (focused embedded terminal or an open text input
+    /// field). Used on Windows so navigation keys never wait for paste-burst coalescing.
+    fn accepts_paste(&mut self) -> bool {
+        self.pane().is_some_and(|embed| embed.focused)
+            || (self.tab == ui::Tab::Fleet && self.agents.draft.is_some())
+            || self.agents.naming.is_some()
+            || (self.tab == ui::Tab::Fleet && self.agents.grouping.is_some())
+            || self.rename.is_some()
+            || (self.agents.typing && self.tab == ui::Tab::Fleet)
+            || self.picker.is_some()
     }
 
     /// Text pasted: the agent's, while it has the keys; the new session's prompt, or typed into a
@@ -3712,6 +3724,311 @@ fn normalize_key(mut key: KeyEvent) -> KeyEvent {
     key
 }
 
+/// How long to wait after the first pasteable key on Windows to detect whether another key from a
+/// clipboard paste is already queued (far below human typing >= 50 ms and key repeat >= 30 ms).
+const PASTE_FIRST_GAP: Duration = Duration::from_millis(5);
+/// How long to keep draining subsequent chunks once a Windows paste burst is underway.
+const PASTE_CONT_GAP: Duration = Duration::from_millis(15);
+/// How long to wait for the closing `ESC [ 2 0 1 ~` inside an explicit bracketed paste sequence.
+const PASTE_BRACKET_GAP: Duration = Duration::from_millis(50);
+const PASTE_OPEN: [char; 5] = ['[', '2', '0', '0', '~'];
+const PASTE_CLOSE: [char; 5] = ['[', '2', '0', '1', '~'];
+
+/// Extracts the pasted character and whether it came from CR/Enter, or `None` for non-pasteable
+/// navigation / shortcut keys.
+fn paste_char(key: KeyEvent) -> Option<(char, bool)> {
+    let key = normalize_key(key);
+    let mods = key.modifiers;
+    if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Enter if !mods.contains(KeyModifiers::SHIFT) => Some(('\n', true)),
+        KeyCode::Char('\r') => Some(('\n', true)),
+        KeyCode::Char('\n') => Some(('\n', false)),
+        KeyCode::Tab => Some(('\t', false)),
+        KeyCode::Char(c) if !c.is_control() => Some((c, false)),
+        _ => None,
+    }
+}
+
+/// Coalesces Windows console paste bursts into `Event::Paste(String)`.
+///
+/// On Windows, `crossterm` reads Win32 `INPUT_RECORD`s via `ReadConsoleInputW` without
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT`, so it never emits `Event::Paste`. Pasting in Windows Terminal
+/// or ConHost delivers clipboard text either as a rapid burst of `KeyEvent`s (where every newline
+/// arrives as `KeyCode::Enter` and would otherwise submit immediately) or as literal
+/// `ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~` key events, and delivers non-ASCII Unicode characters via
+/// synthetic `VK_MENU` `KeyEventKind::Release` events without a preceding `Press`.
+#[derive(Default)]
+struct InputCoalescer {
+    pending: VecDeque<Event>,
+    pressed_chars: HashSet<char>,
+}
+
+impl InputCoalescer {
+    fn pop_pending(&mut self) -> Option<Event> {
+        self.pending.pop_front()
+    }
+
+    fn record_press(&mut self, code: KeyCode) {
+        if let KeyCode::Char(c) = code {
+            if self.pressed_chars.len() > 64 {
+                self.pressed_chars.clear();
+            }
+            self.pressed_chars.insert(c);
+            for lower in c.to_lowercase() {
+                self.pressed_chars.insert(lower);
+            }
+        }
+    }
+
+    fn take_pressed_release(&mut self, code: KeyCode) -> bool {
+        let KeyCode::Char(c) = code else {
+            return matches!(code, KeyCode::Enter | KeyCode::Tab);
+        };
+        let mut removed = self.pressed_chars.remove(&c);
+        for lower in c.to_lowercase() {
+            removed |= self.pressed_chars.remove(&lower);
+        }
+        removed
+    }
+
+    /// Processes a freshly read event on Windows, returning either the event itself (with synthetic
+    /// `VK_MENU` Unicode releases promoted to `Press`) or a coalesced `Event::Paste(String)`. Any
+    /// trailing non-paste event is queued into `self.pending` so nothing is ever lost.
+    fn coalesce<F>(
+        &mut self,
+        first: Event,
+        accepts_paste: bool,
+        mut poll_read: F,
+    ) -> io::Result<Event>
+    where
+        F: FnMut(Duration) -> io::Result<Option<Event>>,
+    {
+        match first {
+            Event::FocusGained | Event::FocusLost => {
+                self.pressed_chars.clear();
+                return Ok(first);
+            }
+            Event::Key(_) => {}
+            other => return Ok(other),
+        }
+        let Event::Key(raw_key) = first else {
+            unreachable!()
+        };
+        let norm = normalize_key(raw_key);
+        let (first_event, first_was_synthetic) = match raw_key.kind {
+            KeyEventKind::Release => {
+                if self.take_pressed_release(norm.code) {
+                    return Ok(Event::Key(raw_key));
+                }
+                if let KeyCode::Char(c) = norm.code
+                    && !c.is_ascii()
+                {
+                    let promoted = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                    (Event::Key(promoted), true)
+                } else {
+                    return Ok(Event::Key(raw_key));
+                }
+            }
+            KeyEventKind::Press => {
+                self.record_press(norm.code);
+                (Event::Key(raw_key), false)
+            }
+            KeyEventKind::Repeat => return Ok(Event::Key(raw_key)),
+        };
+
+        if !accepts_paste {
+            return Ok(first_event);
+        }
+
+        // Literal `ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~` delivered as raw Win32 key events.
+        if !first_was_synthetic && norm.code == KeyCode::Esc && norm.modifiers.is_empty() {
+            return self.coalesce_literal_bracketed(first_event, &mut poll_read);
+        }
+
+        let Event::Key(first_key) = first_event else {
+            unreachable!()
+        };
+        let Some((first_ch, first_is_cr)) = paste_char(first_key) else {
+            return Ok(first_event);
+        };
+
+        let mut text = String::new();
+        text.push(first_ch);
+        let mut prev_was_cr = first_is_cr;
+        let mut count = 1usize;
+        let mut saw_release_between_keys = first_was_synthetic;
+        let mut saw_release_since_last_press = first_was_synthetic;
+        let mut second_raw: Option<Event> = None;
+        let first_deadline = Instant::now() + PASTE_FIRST_GAP;
+
+        loop {
+            let wait = if count < 2 {
+                let Some(left) = first_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                left
+            } else {
+                PASTE_CONT_GAP
+            };
+            let Some(ev) = poll_read(wait)? else {
+                break;
+            };
+            match ev {
+                Event::Key(k) if k.kind == KeyEventKind::Release => {
+                    let nk = normalize_key(k);
+                    if self.take_pressed_release(nk.code) {
+                        saw_release_since_last_press = true;
+                    } else if let KeyCode::Char(c) = nk.code
+                        && !c.is_ascii()
+                    {
+                        saw_release_between_keys = true;
+                        saw_release_since_last_press = true;
+                        text.push(c);
+                        prev_was_cr = false;
+                        count += 1;
+                    }
+                }
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    let nk = normalize_key(k);
+                    if let Some((ch, is_cr)) = paste_char(nk) {
+                        self.record_press(nk.code);
+                        if saw_release_since_last_press {
+                            saw_release_between_keys = true;
+                        }
+                        saw_release_since_last_press = false;
+                        if count == 1 {
+                            second_raw = Some(Event::Key(k));
+                        }
+                        if ch == '\n' && !is_cr && prev_was_cr {
+                            prev_was_cr = false;
+                        } else {
+                            text.push(ch);
+                            prev_was_cr = is_cr;
+                        }
+                        count += 1;
+                    } else {
+                        self.pending.push_back(Event::Key(k));
+                        break;
+                    }
+                }
+                Event::Key(_) => {}
+                other => {
+                    self.pending.push_back(other);
+                    break;
+                }
+            }
+        }
+
+        // Distinguish clipboard pastes from a human rolling two fingers on two keys (e.g. `y` +
+        // `Enter` where both Presses arrive before any Release).
+        if count >= 3 || (count == 2 && saw_release_between_keys) {
+            Ok(Event::Paste(text))
+        } else {
+            if let Some(second) = second_raw {
+                self.pending.push_front(second);
+            }
+            Ok(first_event)
+        }
+    }
+
+    fn coalesce_literal_bracketed<F>(
+        &mut self,
+        esc_event: Event,
+        poll_read: &mut F,
+    ) -> io::Result<Event>
+    where
+        F: FnMut(Duration) -> io::Result<Option<Event>>,
+    {
+        let mut buffered: Vec<Event> = Vec::new();
+        let mut matched = 0usize;
+        while matched < PASTE_OPEN.len() {
+            let Some(ev) = poll_read(PASTE_FIRST_GAP)? else {
+                self.pending.extend(buffered);
+                return Ok(esc_event);
+            };
+            match ev {
+                Event::Key(k) if k.kind == KeyEventKind::Release => {
+                    let _ = self.take_pressed_release(normalize_key(k).code);
+                }
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press
+                        && normalize_key(k).code == KeyCode::Char(PASTE_OPEN[matched]) =>
+                {
+                    self.record_press(normalize_key(k).code);
+                    buffered.push(Event::Key(k));
+                    matched += 1;
+                }
+                other => {
+                    buffered.push(other);
+                    self.pending.extend(buffered);
+                    return Ok(esc_event);
+                }
+            }
+        }
+
+        let mut text = String::new();
+        let mut prev_was_cr = false;
+        let mut in_close: Option<usize> = None;
+        while let Some(ev) = poll_read(PASTE_BRACKET_GAP)? {
+            match ev {
+                Event::Key(k) if k.kind == KeyEventKind::Release => {
+                    let nk = normalize_key(k);
+                    if !self.take_pressed_release(nk.code)
+                        && let KeyCode::Char(c) = nk.code
+                        && !c.is_ascii()
+                    {
+                        in_close = None;
+                        text.push(c);
+                        prev_was_cr = false;
+                    }
+                }
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    let nk = normalize_key(k);
+                    if nk.code == KeyCode::Esc && nk.modifiers.is_empty() {
+                        in_close = Some(0);
+                        continue;
+                    }
+                    if let Some(pos) = in_close {
+                        if nk.code == KeyCode::Char(PASTE_CLOSE[pos]) {
+                            self.record_press(nk.code);
+                            if pos + 1 == PASTE_CLOSE.len() {
+                                break;
+                            }
+                            in_close = Some(pos + 1);
+                            continue;
+                        }
+                        for &c in &PASTE_CLOSE[..pos] {
+                            text.push(c);
+                        }
+                        in_close = None;
+                    }
+                    if let Some((ch, is_cr)) = paste_char(nk) {
+                        self.record_press(nk.code);
+                        if ch == '\n' && !is_cr && prev_was_cr {
+                            prev_was_cr = false;
+                        } else {
+                            text.push(ch);
+                            prev_was_cr = is_cr;
+                        }
+                    } else {
+                        self.pending.push_back(Event::Key(k));
+                        break;
+                    }
+                }
+                Event::Key(_) => {}
+                other => {
+                    self.pending.push_back(other);
+                    break;
+                }
+            }
+        }
+        Ok(Event::Paste(text))
+    }
+}
+
 /// Terminal backed by `SyncBackend` so every frame is emitted atomically inside DEC Mode 2026
 /// synchronized output with the hardware cursor hidden before cell diffs and positioned *before*
 /// being shown — eliminating cursor flicker over animated spinners (`1 trabalhando`, embedded
@@ -3933,6 +4250,7 @@ fn run(terminal: &mut Screen, mut scanner: Scanner, app: &mut App) -> io::Result
     let started = Instant::now();
     let mut drawn = ui::Drawn::default();
     let mut draw = true;
+    let mut input = InputCoalescer::default();
     loop {
         // A frame when something changed: a key, the mouse, what the agent wrote, or the
         // spinner's turn, which also brings what the disk said since the last one.
@@ -3965,9 +4283,28 @@ fn run(terminal: &mut Screen, mut scanner: Scanner, app: &mut App) -> io::Result
         } else {
             150
         };
-        if event::poll(Duration::from_millis(wait))? {
+        let next_event = if let Some(ev) = input.pop_pending() {
+            Some(ev)
+        } else if event::poll(Duration::from_millis(wait))? {
+            let raw = event::read()?;
+            let ev = if cfg!(windows) {
+                input.coalesce(raw, app.accepts_paste(), |timeout| {
+                    if event::poll(timeout)? {
+                        Ok(Some(event::read()?))
+                    } else {
+                        Ok(None)
+                    }
+                })?
+            } else {
+                raw
+            };
+            Some(ev)
+        } else {
+            None
+        };
+        if let Some(ev) = next_event {
             draw = true;
-            let next = match event::read()? {
+            let next = match ev {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.press(key),
                 Event::Mouse(mouse) => app.mouse(mouse, &drawn),
                 Event::Paste(text) => {
@@ -6019,5 +6356,87 @@ mod tests {
         let alt_b = normalize_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
         assert_eq!(alt_b.modifiers, KeyModifiers::ALT);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_paste_coalescer_merges_multiline_bursts_brackets_and_unicode_releases() {
+        let press_ev =
+            |code, mods| Event::Key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Press));
+        let release_ev =
+            |code, mods| Event::Key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Release));
+        let none = KeyModifiers::NONE;
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        // 1. Single keypress stays an ordinary Event::Key.
+        let mut c = InputCoalescer::default();
+        let ev = c
+            .coalesce(press_ev(KeyCode::Char('a'), none), true, |_| Ok(None))
+            .unwrap();
+        assert_eq!(ev, press_ev(KeyCode::Char('a'), none));
+
+        // 2. Multiline Windows Terminal paste (Press+Release pairs with Enter, AltGr chars, and a
+        //    synthetic VK_MENU Release for `á`) coalesces into a single Event::Paste without losing
+        //    a trailing non-paste event.
+        let mut queue = VecDeque::from([
+            release_ev(KeyCode::Char('o'), none),
+            press_ev(KeyCode::Char('i'), none),
+            release_ev(KeyCode::Char('i'), none),
+            press_ev(KeyCode::Enter, none),
+            release_ev(KeyCode::Enter, none),
+            press_ev(KeyCode::Char('\n'), none),
+            release_ev(KeyCode::Char('\n'), none),
+            press_ev(KeyCode::Char('ç'), altgr),
+            release_ev(KeyCode::Char('ç'), altgr),
+            release_ev(KeyCode::Char('á'), none), // VK_MENU synthetic Unicode char
+            press_ev(KeyCode::Enter, none),
+            release_ev(KeyCode::Enter, none),
+            Event::Resize(120, 40),
+        ]);
+        let ev = c
+            .coalesce(press_ev(KeyCode::Char('o'), none), true, |_| {
+                Ok(queue.pop_front())
+            })
+            .unwrap();
+        assert_eq!(ev, Event::Paste("oi\nçá\n".into()));
+        assert_eq!(c.pop_pending(), Some(Event::Resize(120, 40)));
+
+        // 3. Literal `ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~` key sequence strips markers into Event::Paste.
+        let mut lit = VecDeque::from([
+            press_ev(KeyCode::Char('['), none),
+            press_ev(KeyCode::Char('2'), none),
+            press_ev(KeyCode::Char('0'), none),
+            press_ev(KeyCode::Char('0'), none),
+            press_ev(KeyCode::Char('~'), none),
+            press_ev(KeyCode::Char('x'), none),
+            press_ev(KeyCode::Enter, none),
+            press_ev(KeyCode::Char('y'), none),
+            press_ev(KeyCode::Esc, none),
+            press_ev(KeyCode::Char('['), none),
+            press_ev(KeyCode::Char('2'), none),
+            press_ev(KeyCode::Char('0'), none),
+            press_ev(KeyCode::Char('1'), none),
+            press_ev(KeyCode::Char('~'), none),
+        ]);
+        let ev = c
+            .coalesce(press_ev(KeyCode::Esc, none), true, |_| Ok(lit.pop_front()))
+            .unwrap();
+        assert_eq!(ev, Event::Paste("x\ny".into()));
+
+        // 4. Two-key human roll (`y` + `Enter` pressed before any Release) stays two Key events so
+        //    fast typing + Enter still submits!
+        let mut roll = VecDeque::from([press_ev(KeyCode::Enter, none)]);
+        let ev = c
+            .coalesce(press_ev(KeyCode::Char('y'), none), true, |_| {
+                Ok(roll.pop_front())
+            })
+            .unwrap();
+        assert_eq!(ev, press_ev(KeyCode::Char('y'), none));
+        assert_eq!(c.pop_pending(), Some(press_ev(KeyCode::Enter, none)));
+
+        // 5. Pasting a single accented char via VK_MENU Release promotes cleanly to Press.
+        let ev = c
+            .coalesce(release_ev(KeyCode::Char('é'), none), true, |_| Ok(None))
+            .unwrap();
+        assert_eq!(ev, press_ev(KeyCode::Char('é'), none));
     }
 }

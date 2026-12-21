@@ -209,9 +209,10 @@ pub struct Daemon {
 }
 
 /// Live daemons in `<dir>/daemon/*.json` whose PIDs are currently running on this machine,
-/// most recently written first.
+/// prioritizing the shared `cli-server.json` daemon first and most recently written next,
+/// deduplicated by `(pid, port)`.
 pub fn daemons(dir: &Path, system: &System) -> Vec<Daemon> {
-    let mut entries: Vec<(std::time::SystemTime, Daemon)> = fs::read_dir(dir.join("daemon"))
+    let mut entries: Vec<(bool, std::time::SystemTime, Daemon)> = fs::read_dir(dir.join("daemon"))
         .into_iter()
         .flatten()
         .flatten()
@@ -222,19 +223,27 @@ pub fn daemons(dir: &Path, system: &System) -> Vec<Daemon> {
             }
             let value: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
             let pid = value["pid"].as_u64()?;
-            let port = u16::try_from(value["httpPort"].as_u64()?).ok()?;
+            let port_raw = value["httpPort"]
+                .as_u64()
+                .or_else(|| value["port"].as_u64())?;
+            let port = u16::try_from(port_raw).ok()?;
             let csrf_token = value["csrfToken"].as_str()?.to_string();
             if port == 0 || csrf_token.is_empty() {
                 return None;
             }
             let pid_u32 = u32::try_from(pid).ok()?;
             system.process(Pid::from_u32(pid_u32))?;
+            let is_shared = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "cli-server.json");
             let mtime = entry
                 .metadata()
                 .ok()
                 .and_then(|meta| meta.modified().ok())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             Some((
+                is_shared,
                 mtime,
                 Daemon {
                     pid,
@@ -244,8 +253,96 @@ pub fn daemons(dir: &Path, system: &System) -> Vec<Daemon> {
             ))
         })
         .collect();
-    entries.sort_by(|(a, _), (b, _)| b.cmp(a));
-    entries.into_iter().map(|(_, daemon)| daemon).collect()
+    entries.sort_by(|(a_shared, a_time, _), (b_shared, b_time, _)| {
+        b_shared.cmp(a_shared).then_with(|| b_time.cmp(a_time))
+    });
+    let mut seen: HashSet<(u64, u16)> = HashSet::new();
+    entries
+        .into_iter()
+        .filter_map(|(_, _, daemon)| seen.insert((daemon.pid, daemon.port)).then_some(daemon))
+        .collect()
+}
+
+/// Whether the shared local `agy` CLI server (`<dir>/daemon/cli-server.json`) is currently
+/// accepting connections on localhost.
+pub fn server_running(dir: &Path) -> bool {
+    let path = dir.join("daemon").join("cli-server.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(port) = value["port"]
+        .as_u64()
+        .or_else(|| value["httpPort"].as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p != 0)
+    else {
+        return false;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
+}
+
+/// Ensures the detached shared local `agy` CLI server (`agy server start`) is running for `dir`
+/// so conversations launched with `agy --server` keep working even after deck closes or restarts.
+/// Returns `true` when the shared server is reachable and `--server` can be passed safely.
+pub fn ensure_server(agy: &str, dir: &Path) -> bool {
+    if server_running(dir) {
+        return true;
+    }
+    if !looks_like_agy_dir(dir) {
+        return false;
+    }
+    let mut cmd = Command::new(agy);
+    cmd.args(["server", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_env(&mut cmd, dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return server_running(dir);
+            }
+        }
+    }
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ready_deadline {
+        if server_running(dir) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server_running(dir)
 }
 
 /// Calls `product.v1.ConversationService/<method>` on a local `agy` daemon over HTTP/1.1 using
@@ -496,9 +593,9 @@ pub fn clean_conversation(agy: &str, dir: &Path, id: &str) -> Result<(), String>
     run_sync(agy, &["conversations", "clean", "--yes", id], dir, None).map(|_| ())
 }
 
-/// Starts a new `agy` conversation in background via `agy -p <prompt> --model <model> [--effort
-/// <effort>]` in `cwd`. Waits briefly to catch immediate startup failures, then detaches so the
-/// turn continues running in the background while deck tracks it.
+/// Starts a new `agy` conversation in background via `agy [--server] -p <prompt> --model <model>
+/// [--effort <effort>]` in `cwd`. Waits briefly to catch immediate startup failures, then detaches
+/// so the turn continues running in the background while deck tracks it.
 pub fn new_session(
     agy: &str,
     dir: &Path,
@@ -507,14 +604,19 @@ pub fn new_session(
     effort: Option<&str>,
     prompt: &str,
 ) -> Result<String, String> {
-    let mut args = vec!["-p", prompt, "--model", model];
+    let mut args = Vec::new();
+    if ensure_server(agy, dir) {
+        args.push("--server");
+    }
+    args.extend(["-p", prompt, "--model", model]);
     if let Some(effort) = effort {
         args.extend(["--effort", effort]);
     }
     spawn_background(agy, &args, dir, cwd, "sessão agy iniciada em background")
 }
 
-/// Continues an `agy` conversation in background via `agy --conversation <id> -p continue`.
+/// Continues an `agy` conversation in background via `agy [--server] --conversation <id> -p
+/// continue`.
 pub fn continue_session(
     agy: &str,
     dir: &Path,
@@ -523,13 +625,12 @@ pub fn continue_session(
 ) -> Result<String, String> {
     let cwd = cwd.ancestors().find(|at| at.is_dir()).unwrap_or(cwd);
     let short: String = session.chars().take(8).collect();
-    spawn_background(
-        agy,
-        &["--conversation", session, "-p", "continue"],
-        dir,
-        cwd,
-        &format!("{short} retomada no agy"),
-    )
+    let mut args = Vec::new();
+    if ensure_server(agy, dir) {
+        args.push("--server");
+    }
+    args.extend(["--conversation", session, "-p", "continue"]);
+    spawn_background(agy, &args, dir, cwd, &format!("{short} retomada no agy"))
 }
 
 fn spawn_background(
@@ -604,6 +705,12 @@ pub fn run_sync(
         cmd.current_dir(cwd);
     }
     apply_env(&mut cmd, dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("agy {what}: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let status = loop {
@@ -1487,5 +1594,89 @@ mod tests {
             "agy-2"
         );
         assert_eq!(account_label(Path::new("/tmp/work-agy")), "work-agy");
+    }
+
+    #[test]
+    fn daemons_recognizes_prioritizes_and_deduplicates_cli_server_json() {
+        let dir = scratch("agy-cli-server-daemons");
+        let daemon_dir = dir.join("daemon");
+        fs::create_dir_all(&daemon_dir).unwrap();
+        let pid = u64::from(std::process::id());
+        // Shared server writes both cli-server.json (with "port") and cli_<port>.json (with "httpPort").
+        fs::write(
+            daemon_dir.join("cli-server.json"),
+            json!({
+                "pid": pid,
+                "port": 61086,
+                "csrfToken": "shared-tok",
+                "mode": "local"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            daemon_dir.join("cli_61086.json"),
+            json!({
+                "pid": pid,
+                "httpPort": 61086,
+                "csrfToken": "shared-tok"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            daemon_dir.join("cli_62000.json"),
+            json!({
+                "pid": pid,
+                "httpPort": 62000,
+                "csrfToken": "other-tok"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let system = crate::agents::processes();
+        let list = daemons(&dir, &system);
+        assert_eq!(
+            list.len(),
+            2,
+            "duplicate (pid, port) should be deduplicated"
+        );
+        assert_eq!(list[0].port, 61086, "cli-server.json should be prioritized");
+        assert_eq!(list[0].csrf_token, "shared-tok");
+        assert_eq!(list[1].port, 62000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_running_and_ensure_server_detect_live_cli_server() {
+        let dir = scratch("agy-server-live");
+        let daemon_dir = dir.join("daemon");
+        fs::create_dir_all(&daemon_dir).unwrap();
+        assert!(!server_running(&dir));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(
+            daemon_dir.join("cli-server.json"),
+            json!({
+                "pid": u64::from(std::process::id()),
+                "port": port,
+                "csrfToken": "live-tok"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(server_running(&dir));
+        assert!(ensure_server("agy-nonexistent-binary", &dir));
+
+        drop(listener);
+        assert!(!server_running(&dir));
+
+        // Non-agy directories skip spawning `agy server start`.
+        let empty = scratch("agy-not-a-dir");
+        assert!(!ensure_server("agy-nonexistent-binary", &empty));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

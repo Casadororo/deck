@@ -163,17 +163,19 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
   ![A aba agents com o Ctrl+K e #4171 digitado na busca: só BI Perf, da conta 3, no portal, que trabalhou nesse PR, e embaixo 7 sessões fora dos filtros](search.png)
 
 - **Cada sessão abre na própria conta.** `Enter` abre dentro do deck o `claude attach` de uma
-  sessão do Claude Code (com o `CLAUDE_CONFIG_DIR` da conta dela) ou o `agy --conversation <id>`
-  de uma sessão do `agy` (com o `ANTIGRAVITY_APP_DATA_DIR` quando diferente do padrão), como na
+  sessão do Claude Code (com o `CLAUDE_CONFIG_DIR` da conta dela) ou o
+  `agy --server --conversation <id>` de uma sessão do `agy` (com o `ANTIGRAVITY_APP_DATA_DIR`
+  quando diferente do padrão), como na
   [sessão dentro do deck](#o-claude-code-da-sessão-dentro-do-deck): `Ctrl+Z` volta para a lista,
-  `Tab` volta para a sessão e `Esc` a recolhe. Conversas abertas do `agy` ficam vivas em segundo
-  plano quando você sai com `Ctrl+Z`/`Esc` ou abre outra conversa, sem encerrar o turno em
-  andamento (só o `Ctrl+X` a arquiva/encerra). Quando há contas do Claude Code e do `agy` na mesma
-  máquina, a lista abre unificada por repositório com o prefixo colorido `agy ` inline antes do
-  nome das sessões Gemini, sem ocupar uma coluna extra; o `g` continua alternando o agrupamento por
-  conta. Na linha de uma conta (ou clicando no cartão dela), o `Enter` abre o `claude agents` ou o
-  `agy agentview`. Com o painel ao lado da lista, a sessão escolhida aparece ao lado, com os
-  detalhes em cima e o terminal dela embaixo, acompanhando a seleção.
+  `Tab` volta para a sessão e `Esc` a recolhe. O deck garante que o servidor compartilhado local do
+  `agy` (`agy server start`) esteja ativo e conecta as conversas com `--server`, para que os turnos
+  em andamento continuem rodando em segundo plano mesmo ao trocar de conversa, fechar ou reiniciar
+  o deck (como no Claude Code; só o `Ctrl+X` arquiva/encerra). Quando há contas do Claude Code e do
+  `agy` na mesma máquina, a lista abre unificada por repositório com o prefixo colorido `agy `
+  inline antes do nome das sessões Gemini, sem ocupar uma coluna extra; o `g` continua alternando o
+  agrupamento por conta. Na linha de uma conta (ou clicando no cartão dela), o `Enter` abre o
+  `claude agents` ou o `agy --server agentview`. Com o painel ao lado da lista, a sessão escolhida
+  aparece ao lado, com os detalhes em cima e o terminal dela embaixo, acompanhando a seleção.
 - **Criar uma sessão nova** (`espaço`), como o `claude agents` começa uma: uma caixa no lugar do
   rodapé para escrever o pedido, que quebra entre palavras onde a caixa acaba, como no Claude Code
   (`Alt+Enter`, ou `Shift+Enter`, quebra a linha, e `↑↓` anda entre elas), e, embaixo, onde e como
@@ -438,8 +440,9 @@ página num iframe. A lista continua viva ao lado, atualizando a cada 2 s.
   Passar pela lista com `j` e `k` não abre um `claude attach` por linha: só um fica aberto, o da
   linha onde a seleção parou.
 - **As teclas são dele** enquanto a moldura está acesa: `Esc`, `Ctrl+C`, `Shift+Tab`, `←` (a lista
-  de agentes do próprio Claude Code) e colar um texto inteiro. O mouse sobre ele também vai para
-  ele, como num terminal.
+  de agentes do próprio Claude Code) e colar um texto inteiro com várias linhas (enviado via
+  *bracketed paste*, também no Windows, para que quebras de linha não enviem a mensagem antes da
+  hora). O mouse sobre ele também vai para ele, como num terminal.
 - **`Ctrl+Z` volta ao deck**, como sai de um `claude attach` em qualquer terminal; `Ctrl+]`
   também. A sessão continua aberta: à direita, com o Claude Code ao lado da lista, ou atrás da
   lista, sem ele. `Tab`, ou um clique nela, volta para ela.
