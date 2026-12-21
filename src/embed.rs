@@ -54,7 +54,14 @@ pub struct Embed {
     pub ended: Option<String>,
     /// When the program started, in seconds since the epoch.
     pub since: u64,
+    /// Since when the terminal is a column narrower than the pane, to claim the pane's size back
+    /// (`claim`); the next `resize` after `CLAIM` gives the column back.
+    claimed: Option<Instant>,
 }
+
+/// How long the terminal stays a column narrower when the pane claims its size: time for the
+/// program to read the new size and tell its session.
+const CLAIM: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 struct SyncBuffer {
@@ -292,6 +299,7 @@ impl Embed {
             child: Some(child),
             ended: None,
             since: crate::scan::now(),
+            claimed: None,
         })
     }
 
@@ -337,10 +345,13 @@ impl Embed {
         self.parser.screen()
     }
 
-    /// The terminal follows the pane's size.
+    /// The terminal follows the pane's size, and gets back the column a claim took.
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let (rows, cols) = (rows.max(2), cols.max(10));
-        if self.parser.screen().size() == (rows, cols) {
+        let settled = self.claimed.is_some_and(|since| since.elapsed() >= CLAIM);
+        if settled {
+            self.claimed = None;
+        } else if self.parser.screen().size() == (rows, cols) {
             return;
         }
         self.parser.screen_mut().set_size(rows, cols);
@@ -350,6 +361,21 @@ impl Embed {
             pixel_width: 0,
             pixel_height: 0,
         });
+    }
+
+    /// The pane's size, claimed back for its session: two decks attached to one session share
+    /// its single screen, which takes the size of the last one that changed. A terminal set to
+    /// the size it has tells the program nothing, so it goes a column narrower first, and
+    /// `resize` gives the column back a moment later.
+    fn claim(&mut self) {
+        let (rows, cols) = self.parser.screen().size();
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols: cols - 1,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        self.claimed = Some(Instant::now());
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -371,10 +397,14 @@ impl Embed {
         self.write(&bytes);
     }
 
-    /// The keys go to the agent, or back to deck; the program hears it when it asked to.
+    /// The keys go to the agent, or back to deck; the program hears it when it asked to. Entering
+    /// claims the pane's size, which a deck on another computer may have changed.
     pub fn focus(&mut self, on: bool) {
         if self.focused != on && self.parser.callbacks().focus_events {
             self.write(if on { b"\x1b[I" } else { b"\x1b[O" });
+        }
+        if on && !self.focused {
+            self.claim();
         }
         self.focused = on;
     }
@@ -790,6 +820,40 @@ mod tests {
             "screen was: {:?}",
             embed.screen().contents()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entering_claims_the_pane_size_with_a_column_less_then_the_pane_s_own() {
+        let mut command = CommandBuilder::new("sh");
+        // Prints its size as it starts and each time it changes, as a program that redraws does.
+        command.args([
+            "-c",
+            "trap 'stty size' WINCH; stty size; while :; do sleep 0.02; done",
+        ]);
+        let mut embed = Embed::spawn(command, "test", "test", (12, 40)).unwrap();
+        let printed = |embed: &Embed| -> Vec<String> {
+            let contents = embed.screen().contents();
+            contents.lines().map(str::to_string).collect()
+        };
+        let until = |embed: &mut Embed, lines: &[&str]| {
+            let start = std::time::Instant::now();
+            while printed(embed) != lines && start.elapsed().as_secs() < 5 {
+                embed.pump();
+                // The loop resizes on each frame, to the pane's size.
+                embed.resize(12, 40);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(printed(embed), lines);
+        };
+        until(&mut embed, &["12 40"]);
+        embed.focus(false);
+        embed.focus(true);
+        until(&mut embed, &["12 40", "12 39", "12 40"]);
+        // Already in, the keys going to it change nothing.
+        embed.focus(true);
+        std::thread::sleep(CLAIM * 2);
+        until(&mut embed, &["12 40", "12 39", "12 40"]);
     }
 
     #[cfg(unix)]
