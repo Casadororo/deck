@@ -50,6 +50,7 @@ pub fn key(prompt: &mut Field, key: KeyEvent) -> Did {
 
 /// What is pasted, at the cursor, its lines kept.
 pub fn paste(prompt: &mut Field, text: &str) {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     for c in text.chars().filter(|c| !c.is_control() || *c == '\n') {
         prompt.insert(c);
     }
