@@ -76,6 +76,7 @@ pub enum Action {
     Notice,
     Tabs,
     AutoUpdate,
+    Agy,
 }
 
 /// Each action: its name in the file, what it does, and the keys deck comes with, all `Global`.
@@ -116,6 +117,7 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
     (Action::Notice, "app:openNotice", "abrir o aviso do canto: a sessão que espera você, ou o PR revisado", &["ctrl+o"]),
     (Action::Tabs, "app:tabs", "as abas: criar uma com um comando do terminal, ligar e desligar, editar, ordenar e tirar", &[]),
     (Action::AutoUpdate, "app:toggleAutoUpdate", "o deck se atualizar sozinho, de hora em hora, ou só com deck update", &[]),
+    (Action::Agy, "app:toggleAgy", "o agy (Gemini) no deck: as contas e as sessões dele, ou só as do Claude Code", &[]),
 ];
 
 /// The other keys deck comes with, each where it works, besides the global ones of `ACTIONS`.

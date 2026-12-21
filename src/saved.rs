@@ -22,8 +22,9 @@ pub fn dir() -> Option<PathBuf> {
 
 /// The files in deck's folder: `theme`, the name of the theme in use, `tabs`, the tabs in their
 /// order, and `tab`, the one deck opens in, `details`, `on` or `off`, whether the details panel
-/// shows, `claude`, `on` or `off`, whether the agent's Claude Code shows beside the list, and
-/// `autoupdate`, `on` or `off`, whether deck updates itself.
+/// shows, `claude`, `on` or `off`, whether the agent's Claude Code shows beside the list,
+/// `autoupdate`, `on` or `off`, whether deck updates itself, and `agy`, `on` or `off`, whether it
+/// reads the `agy` folders it finds.
 pub struct Saved {
     /// None without a $HOME: nothing is read, and saving says why it cannot.
     pub dir: Option<PathBuf>,
@@ -338,6 +339,16 @@ impl Saved {
         self.write("autoupdate", value, "o deck se atualizar sozinho")
     }
 
+    /// Whether deck reads the `agy` folders it finds on this machine; anything but `off` does.
+    pub fn agy(&self) -> bool {
+        self.read("agy").is_none_or(|on| on != "off")
+    }
+
+    pub fn save_agy(&self, on: bool) -> Result<(), String> {
+        let value = if on { "on" } else { "off" };
+        self.write("agy", value, "o agy no deck")
+    }
+
     /// The agents Ctrl+X killed, the last first: one JSON per line in `killed`, the last
     /// `KILLED`. A line it cannot read is left out.
     pub fn killed(&self) -> Vec<Dead> {
@@ -562,6 +573,21 @@ pub mod tests {
         assert_eq!(fs::read_to_string(dir.join("autoupdate")).unwrap(), "off\n");
         saved.save_auto_update(true).unwrap();
         assert!(saved.auto_update());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_agy_unless_the_file_says_off() {
+        let dir = scratch("agy-off");
+        let saved = Saved {
+            dir: Some(dir.clone()),
+        };
+        assert!(saved.agy(), "nothing saved: on");
+        saved.save_agy(false).unwrap();
+        assert!(!saved.agy());
+        assert_eq!(fs::read_to_string(dir.join("agy")).unwrap(), "off\n");
+        saved.save_agy(true).unwrap();
+        assert!(saved.agy());
         let _ = fs::remove_dir_all(&dir);
     }
 
