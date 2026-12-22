@@ -64,8 +64,12 @@ Code limits. Without it installed, the tab offers to install its 0.2.0, pinned t
 ### ttyd (beta)
 
 deck in the browser of another computer, without SSH: `Enter` turns on a systemd user service that
-runs [ttyd](https://github.com/tsl0922/ttyd), and Tailscale publishes it to your own devices only.
-Off until you turn the tab on in `Ctrl+D` › Tabs; Linux only.
+runs [ttyd](https://github.com/tsl0922/ttyd) on a Unix socket, with no network port, and Tailscale
+publishes it on your tailnet (if Tailscale refuses, the tab shows the `sudo` command to run once).
+The page asks for no password and is your terminal: whoever your
+tailnet's access rules let in reaches it, which in a shared tailnet is not only you, and so does
+anyone with an account on this computer. Off until you turn the tab on in `Ctrl+D` › Tabs; Linux
+only.
 
 ### Your own tabs
 
@@ -137,8 +141,9 @@ Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · 
     or built in a temporary folder beside it);
   - the file you name with `--svg`.
 
-  The programs it runs for you (`claude`, `agy`, `tailscale`, and `cargo`, which installs vitals
-  and builds an update) write their own files.
+  The programs it runs for you (`claude`, `agy`, `tailscale`, `ttyd`, and `cargo`, which installs
+  vitals and builds an update) write their own files: the socket of `ttyd` goes in a folder that
+  systemd makes in `/run/user/<uid>/`.
 
 ## Development
 
