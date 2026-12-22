@@ -226,6 +226,11 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
   está aberto). A sessão segue, mesmo trabalhando. Uma sessão interativa do Claude Code aberta num
   terminal se renomeia lá, com `/rename`.
 
+  O deck só digita no prompt vazio do Claude Code. Se a tela da sessão mostra um menu (um pedido de
+  permissão, uma pergunta com opções, o menu do limite) ou um texto escrito e não enviado, ele não
+  digita nem uma letra, e o rodapé diz `não digitei nada em <sessão>`. Vale para o **Renomear** e
+  para o **Retomar**: responda lá e tente de novo. Num menu, um número sozinho já escolhe a opção.
+
   ![A aba agents com Ctrl+R na sessão Redesign Agendamento: o nome virou um campo sublinhado na própria linha, Redesign da agenda, com o cursor depois de da, e o rodapé diz Renomeando «Redesign Agendamento» · Enter renomeia · Esc cancela](rename.png)
 
 - **Avisos no canto.** O que pede você aparece num canto, em qualquer aba, e o terminal toca o
@@ -249,7 +254,8 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
   Code, retomar digita `continue` num `claude attach` da própria sessão, como você faria, e sai (e
   uma sessão parada por outro motivo volta com `claude respawn`); no `agy`, roda
   `agy --conversation <id> -p continue` na pasta da conversa. Ela segue a mesma sessão, com a
-  conversa, o modelo e o esforço dela, sem outra ao lado.
+  conversa, o modelo e o esforço dela, sem outra ao lado. Na hora marcada, a retomada só segue se a
+  sessão ainda está parada no limite; senão o rodapé diz que não retomou.
 - **As mesmas sessões do agent view.** As de cada conta são as que o `claude agents` dela lista:
   todas as de background que ele guarda, rodando, paradas, terminadas ou que falharam, por mais
   antigas que sejam (as encerradas com ✗, e o cartão da conta as conta). As que terminaram mas
@@ -570,9 +576,9 @@ a release das páginas públicas dela com o `curl` da máquina, sem login:
 - **Em outro sistema, sem o `curl` ou sem rede até o GitHub**, a versão mais nova é a tag `vX.Y.Z` mais
   alta do repositório, sem contar as pré-versões (`v1.0.0-rc.1`), e o `git ls-remote` lê as tags
   sem baixar nada. O `deck update` a compila com o git e o cargo desta máquina, pelo mesmo acesso
-  do `cargo install` de [Instalar](#instalar), em uns 30 s. No lugar do SHA-256 da release, quem
-  confere é o git, que traz o commit da tag, e o cargo, que com `--locked` confere cada dependência
-  com o SHA-256 do `Cargo.lock`.
+  do `cargo install` de [Instalar](#instalar), em uns 30 s, numa pasta ao lado do deck. No lugar
+  do SHA-256 da release, quem confere é o git, que traz o commit da tag, e o cargo, que com
+  `--locked` confere cada dependência com o SHA-256 do `Cargo.lock`.
 - **Quando o deck da release não roda aqui**, como numa glibc anterior à 2.34 (Ubuntu 20.04), o
   `deck update` diz o porquê, com a linha do erro, e compila a mesma versão com o cargo.
 
@@ -581,6 +587,12 @@ Nos dois caminhos, o deck novo só entra no lugar do que está rodando depois de
 estava, e os decks já abertos seguem na versão antiga até fechar. `$DECK_REPO` troca o repositório
 e faz o `deck update` compilar dele: o https, um fork ou uma cópia local (`file:///...`); o padrão
 é `https://github.com/Casadororo/deck.git`.
+
+O download e a compilação usam pastas ao lado do deck (`.deck-update-<número>.download` e
+`.deck-update-<número>.build`). Elas são criadas na hora, só para o seu usuário, e apagadas no fim.
+Um `Ctrl+C` ou uma queda no meio pode deixar uma delas para trás. Ela não impede a próxima
+atualização, e você pode apagá-la. Se o deck não conseguir apagar uma sobra com o nome que vai usar,
+ele avisa e não muda nada.
 
 O deck aberto também se atualiza sozinho, como o Claude Code. De hora em hora, contada entre todos
 os decks abertos, ele roda em segundo plano o `deck update --quiet`: o mesmo `deck update`, sem
@@ -921,8 +933,8 @@ Fora dela, o próprio deck só grava:
 
 - o `annotations/<id>.pbtxt` de uma conversa do `agy`, quando você a renomeia, ou a traz de volta
   com o `X`, e nenhum servidor do `agy` responde;
-- o próprio executável, que o `deck update` e o deck aberto trocam (o novo é baixado ao lado dele,
-  ou compilado na pasta temporária do sistema);
+- o próprio executável, que o `deck update` e o deck aberto trocam (o novo é baixado ou compilado
+  numa pasta temporária ao lado dele);
 - o arquivo que você passa ao `--svg`.
 
 O deck não escreve em nenhum arquivo do Claude Code. Os programas que ele roda por você (`claude`,
@@ -970,14 +982,16 @@ gravam nada, nem o tema de `--theme`: uma foto da tela é uma olhada, não uma m
 ### Publicar uma versão
 
 Cada merge na `main` publica uma versão sozinha. O workflow Release
-(`.github/workflows/release.yml`) tem três jobs:
+(`.github/workflows/release.yml`) tem quatro jobs:
 
-1. **`tag`** roda o `.github/release.sh`, que cria a tag `vX.Y.Z`, a envia ao GitHub e passa a
+1. **`check`** compila o deck da merge e confere que o `--version` diz a versão do `Cargo.toml`,
+   antes de existir tag.
+2. **`tag`** roda o `.github/release.sh`, que cria a tag `vX.Y.Z`, a envia ao GitHub e passa a
    versão aos jobs seguintes. Um deck que compila (outro sistema, sem o `curl`) já a instala.
-2. **`deck`** compila o deck da tag num contêiner `ubuntu:22.04`, para rodar em todo Linux com
+3. **`deck`** compila o deck da tag num contêiner `ubuntu:22.04`, para rodar em todo Linux com
    glibc 2.34 ou mais nova, e sobe o `deck-x86_64-linux` e o `deck-x86_64-linux.sha256` como
    artefato. O `DECK_RELEASE` do build diz ao deck que ele é de release, e que se atualiza sozinho.
-3. **`publish`** cria a release do GitHub da tag com os arquivos do artefato, e a partir daí o
+4. **`publish`** cria a release do GitHub da tag com os arquivos do artefato, e a partir daí o
    `deck update` a baixa.
 
 A trava `release` cobre só o job `tag`: a tag da merge seguinte sai enquanto o deck da anterior
@@ -992,15 +1006,19 @@ compila.
   dela, `chore: Release vX.Y.Z`: a merge com o `Cargo.toml` e o `Cargo.lock` na versão nova. Como a
   `main` só aceita PR, esse commit fica fora dela, preso à tag, e o `Cargo.toml` da `main` continua
   na última versão que um PR escreveu.
-- **Conferências.** Antes de enviar a tag, o CI compila o deck e confere que o `--version` diz a
-  versão nova, como o `deck update` confere antes da troca. As merges são publicadas uma por vez, e
-  rodar o workflow de novo numa merge que já está numa versão não publica nada.
+- **Conferências.** Antes da tag, o job `check` compila o deck da merge e confere o `--version`, e
+  o `release.sh` confere que o `Cargo.toml` diz a versão nova e que o `Cargo.lock` combina com ele.
+  Depois da tag, o job `deck` confere que o deck compilado diz a versão dela, como o `deck update`
+  confere antes da troca; se não disser, a release não sai, e a merge seguinte publica outra
+  versão. Nenhum job que grava no repositório compila, porque compilar roda o código das
+  dependências. As merges são publicadas uma por vez, e rodar o workflow de novo numa merge que já
+  está numa versão não publica nada.
 
 `.github/release.sh --dry-run` diz, sem publicar nada, o que a merge em que você está publicaria.
 Antes de escolher, o script busca as tags do `origin`, porque o `git pull` não traz as que ficam
 num commit próprio, fora da `main`. Se não conseguir buscar (sem rede, por exemplo), ele avisa e
-escolhe entre as tags que o clone já tem. `cargo test --test release` confere a escolha da versão
-em repositórios de teste.
+escolhe entre as tags que o clone já tem. `cargo test --test release` confere, em repositórios de
+teste, a escolha da versão e que publicar não compila nada.
 `cargo test --test update -- --ignored` roda tudo de verdade: merges num repositório local, o
 `release.sh` publicando as versões e o `deck update` instalando a mais nova numa cópia do deck numa
 pasta temporária, sem tocar no deck instalado.

@@ -43,7 +43,8 @@ All background sessions of every Claude Code config dir (`~/.claude`, `~/.claude
   account overview (`claude agents` / `agy agentview`) on an account header, and come back with
   `Ctrl+Z`; on a wide terminal, `c` keeps it beside the list, following the selection;
 - rename a session, resume one that stopped at its limit, kill/archive one with `Ctrl+X` twice and
-  bring it back with `X`;
+  bring it back with `X` (renaming and resuming type into Claude Code only at its empty prompt,
+  never into a permission request or another menu);
 - open the pull requests a session worked on (`p`), or list them with their CI and review state
   from GitHub (`P`);
 - filter to the sessions waiting for you, by account (including `agy`) or by period, and organize
@@ -137,7 +138,7 @@ Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · 
   - an `agy` conversation's `annotations/<id>.pbtxt`, when you rename it, or bring it back with
     `X`, and no `agy` server answers;
   - its own executable, when `deck update` or the open deck installs a new version (downloaded
-    beside it, or built in the system's temporary folder);
+    or built in a temporary folder beside it);
   - the file you name with `--svg`.
 
   The programs it runs for you (`claude`, `agy`, `tailscale`, `ttyd`, and `cargo`, which installs

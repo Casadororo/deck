@@ -25,7 +25,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, SystemTime};
 
@@ -368,8 +367,8 @@ pub(crate) struct Beside {
 
 impl Beside {
     /// The place beside `installed`, once a file could be made there: before building, whether
-    /// the new deck can go there at all. Nothing waits there during the build, for a Ctrl+C to
-    /// leave behind.
+    /// the new deck can go there at all. The file goes away at once: what waits there during a
+    /// download or a build is its `folder`.
     pub(crate) fn new(installed: PathBuf) -> Result<Self, String> {
         let dir = installed
             .parent()
@@ -386,13 +385,38 @@ impl Beside {
         Ok(Self { installed, staged })
     }
 
+    /// A folder beside for a download or a build, `kind`, made now and for this user alone: no
+    /// one else could have put something in it. One of the same name, left by an update cut short
+    /// whose process had this id, goes first, and one that cannot go fails the update, nothing in
+    /// it used. Those with other ids stay: they may be of an update still running.
+    fn folder(&self, kind: &str) -> Result<Scratch, String> {
+        let path = self.staged.0.with_extension(kind);
+        let fail = |what: &str, error: io::Error| {
+            format!("não dá para {what} {}: {error}; nada mudou", path.display())
+        };
+        if let Err(error) = fs::remove_dir_all(&path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(fail("apagar a sobra de outra atualização,", error));
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // `create` fails on a folder already there, which create_dir_all would take.
+        builder
+            .create(&path)
+            .map_err(|error| fail("criar", error))?;
+        Ok(Scratch(path))
+    }
+
     /// A release's `asset`, which `fetch` puts in a folder beside, staged once its SHA-256 is the
     /// one the release has in `asset.sha256`, executable. The folder goes away, whatever happens.
     pub(crate) fn download(&self, asset: &str, fetch: &Fetch<'_>) -> Result<(), String> {
-        let folder = Scratch(self.staged.0.with_extension("download"));
-        let _ = fs::remove_dir_all(&folder.0);
+        let folder = self.folder("download")?;
         let fail = |error: io::Error| format!("baixar o {asset}: {error}; nada mudou");
-        fs::create_dir_all(&folder.0).map_err(fail)?;
         fetch(&folder.0)?;
         let file = folder.0.join(asset);
         let bytes = fs::read(&file).map_err(fail)?;
@@ -419,7 +443,8 @@ impl Beside {
 
 /// Puts `tag` of `repo` in `place` once it says it is `expected`, like "deck 0.3.0": the release's
 /// deck, downloaded by `fetch`, when the version is a release's and that deck runs here; otherwise
-/// built by `build` in a temporary folder. What is left behind goes away, whatever happens.
+/// built by `build` in a folder beside. What is left behind goes away when this ends; a Ctrl+C
+/// or a crash during a download or a build leaves its folder there.
 fn install(
     place: &Beside,
     repo: &str,
@@ -446,19 +471,14 @@ fn install(
         }
         let _ = fs::remove_file(staged);
     }
+    let root = place.folder("build")?;
     eprintln!("Compilando o {expected} com o cargo…");
-    // A folder of this build's own: the tests build several at once, in one process.
-    static BUILDS: AtomicUsize = AtomicUsize::new(0);
-    let build_id = BUILDS.fetch_add(1, AtomicOrdering::Relaxed);
-    let name = format!("deck-update-{}-{build_id}", std::process::id());
-    let root = Scratch(std::env::temp_dir().join(name));
-    let _ = fs::remove_dir_all(&root.0);
     build(repo, tag, &root.0)?;
     let built = root
         .0
         .join("bin")
         .join(format!("deck{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(&built, staged).map_err(|error| format!("copiar o deck compilado: {error}"))?;
+    fs::rename(&built, staged).map_err(|error| format!("mover o deck compilado: {error}"))?;
     let says = version_of(staged)
         .map_err(|why| format!("o deck compilado não rodou ({why}); nada mudou"))?;
     put(says, &format!("deck compilado da tag {tag}"))
@@ -681,7 +701,7 @@ mod tests {
         same("a deck of another version");
 
         let empty = to_0_3_0(&installed, None, &|_, _, _| Ok(()));
-        assert!(empty.unwrap_err().starts_with("copiar o deck compilado"));
+        assert!(empty.unwrap_err().starts_with("mover o deck compilado"));
         same("a build that left no deck");
 
         let asked = std::cell::RefCell::new(None);
@@ -825,12 +845,13 @@ mod tests {
         fs::remove_file(staged.with_extension("source")).unwrap();
 
         let cargo = std::cell::Cell::new(false);
+        let building = format!(".deck-update-{}.build", std::process::id());
         to_0_3_0(&installed, Some(&fetch), &|repo, tag, root| {
             assert_eq!((repo, tag), ("ssh://repo", "v0.3.0"));
             assert_eq!(
                 listed(&dir),
-                ["deck"],
-                "nothing waits beside it during the build"
+                [building.as_str(), "deck"],
+                "only the build's folder beside it: the download is gone"
             );
             cargo.set(true);
             built(root, "deck 0.3.0");
@@ -873,6 +894,61 @@ mod tests {
                 "deck 0.3.0\n"
             );
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn downloads_and_builds_only_in_a_folder_made_right_then() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("update-left");
+        fs::create_dir_all(&dir).unwrap();
+        let installed = dir.join("deck");
+        fs::write(&installed, "the deck in use").unwrap();
+        let place = Beside::new(installed.clone()).unwrap();
+        let chmod = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let no_fetch = |_: &Path| -> Result<(), String> { panic!("downloads into a folder left") };
+        let no_build = |_: &str, _: &str, _: &Path| -> Result<(), String> {
+            panic!("builds in a folder left")
+        };
+
+        for (kind, fetch) in [("download", Some(&no_fetch as &Fetch<'_>)), ("build", None)] {
+            let left = place.staged.0.with_extension(kind);
+            built(&left, "deck 0.3.0");
+            chmod(&left.join("bin"), 0o555);
+            chmod(&left, 0o555);
+            // Whoever writes anywhere (root) has no such folder to try.
+            if fs::write(left.join("probe"), "").is_ok() {
+                chmod(&left, 0o755);
+                chmod(&left.join("bin"), 0o755);
+                return fs::remove_dir_all(&dir).unwrap();
+            }
+            let error = to_0_3_0(&installed, fetch, &no_build).unwrap_err();
+            let said = format!(
+                "não dá para apagar a sobra de outra atualização, {}: ",
+                left.display()
+            );
+            assert!(error.starts_with(&said), "{error}");
+            assert_eq!(fs::read_to_string(&installed).unwrap(), "the deck in use");
+            chmod(&left, 0o755);
+            chmod(&left.join("bin"), 0o755);
+            fs::remove_dir_all(&left).unwrap();
+        }
+
+        // One that can go, goes: the build starts in an empty folder of this user's alone.
+        built(&place.staged.0.with_extension("build"), "deck 0.2.0");
+        to_0_3_0(&installed, None, &|_, _, root| {
+            assert_eq!(root.parent(), Some(dir.as_path()), "beside the deck");
+            assert!(listed(root).is_empty(), "nothing of what was left");
+            let mode = fs::metadata(root).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            built(root, "deck 0.3.0");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(listed(&dir), ["deck"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
