@@ -8,6 +8,15 @@ use std::time::{Duration, Instant};
 
 use crate::scan::{Agent, Snapshot};
 
+/// Whether a word can be a GitHub owner or repository: nothing a shell or a flag parser reads.
+pub fn github_name(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 /// Parse only GitHub PR URLs; never pass a URL or repository-controlled flags to a shell.
 fn pull_request(url: &str) -> Option<(String, String)> {
     let path = url
@@ -17,13 +26,7 @@ fn pull_request(url: &str) -> Option<(String, String)> {
     if parts.len() != 4 || parts[2] != "pull" {
         return None;
     }
-    if !parts[..2].iter().all(|word| {
-        !word.is_empty()
-            && !word.starts_with('-')
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-    }) {
+    if !parts[..2].iter().all(|word| github_name(word)) {
         return None;
     }
     if parts[3].is_empty() || !parts[3].chars().all(|c| c.is_ascii_digit()) {
