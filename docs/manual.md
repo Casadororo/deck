@@ -341,8 +341,9 @@ Em cima fica a linha do deck, com quantas sessões esperam você e quantas traba
 
 Sem o vitals no `PATH`, a aba aparece apagada, e o `2` pergunta se você quer instalá-lo, com uma
 foto dele, de números inventados. O `y` roda
-`cargo install --locked --git https://github.com/victorlcampos/vitals`, como o README dele ensina,
-sem travar o deck: quando termina, a aba acende e abre, e se não deu, o rodapé diz o erro do cargo.
+`cargo install --locked --git https://github.com/victorlcampos/vitals --rev 83daf18f4092e33fcc21c836c485b51c781438eb`,
+que é o vitals 0.2.0, preso pelo commit, porque uma tag pode mudar de lugar. O deck não trava
+enquanto isso: quando termina, a aba acende e abre, e se não deu, o rodapé diz o erro do cargo.
 Outra tecla fecha a pergunta, e uma instalação em andamento segue.
 
 ![A aba agents numa tela de 150 x 34 com a aba vitals apagada na linha de cima e, no meio, a pergunta: o que o vitals mostra, uma foto dele com CPU, memória, swap, discos e os limites do Claude e do Codex, e embaixo «O vitals não está instalado. Instalar?», com y instala com cargo install e outra tecla fecha](vitals-offer.png)
@@ -754,8 +755,9 @@ mais próxima da paleta de 256.
 
 O disco local e os processos das sessões; com a aba agents aberta, o endereço do uso do Claude
 Code, com o login de cada conta; e o GitHub, pelo `gh` da máquina, para o estado dos PRs. O deck
-só lê: nada do que ele lê é gravado de volta, e numa sessão ele só age pelo próprio `claude`
-(`claude --bg`, `claude attach`, `claude rm`, `claude stop`, `claude respawn`), quando você pede.
+lê as sessões e age nelas pelo próprio `claude` (`claude --bg`, `claude attach`, `claude rm`,
+`claude stop`, `claude respawn`) ou `agy`, quando você pede. O que ele grava fora da pasta dele
+está em [Estado salvo](#estado-salvo).
 
 - **Sessões.** `<conta>/sessions/<pid>.json` e `<conta>/jobs/<id>/state.json` de cada conta, a cada
   2 s: nome, pasta, estado e o pedido de aprovação de cada sessão, as que o `claude agents` da
@@ -881,11 +883,24 @@ As suas escolhas ficam em `~/.config/deck/` (ou `$XDG_CONFIG_HOME/deck/`), cada 
   ao ligá-lo. O systemd do usuário o liga pela pasta do deck, e o `Enter` que o desliga tira essa
   ligação.
 
+Na mesma pasta ficam as leituras do uso das contas (`usage`), a hora em que um deck conferiu a
+versão mais nova (`update`) e como foi (`update.log`). No Unix, o deck deixa a pasta aberta só para
+o dono (`0700`), também a que já existia; o `~/.config` fica como está.
+
 `--print` e `--svg` mostram o tema, a aba, o painel de detalhes e as teclas gravados, a tela que o
-deck abriria, mas não gravam nada. Nada mais é gravado, fora o próprio executável, que o
-`deck update` e o deck aberto trocam, e, na mesma pasta, as leituras do uso das contas (`usage`), a
-hora em que um deck conferiu a versão mais nova (`update`) e como foi (`update.log`). O deck não
-escreve em nenhum arquivo do Claude Code.
+deck abriria, mas não gravam nada na pasta.
+
+Fora dela, o próprio deck só grava:
+
+- o `annotations/<id>.pbtxt` de uma conversa do `agy`, quando você a renomeia, ou a traz de volta
+  com o `X`, e nenhum servidor do `agy` responde;
+- o próprio executável, que o `deck update` e o deck aberto trocam (o novo é baixado ao lado dele,
+  ou compilado na pasta temporária do sistema);
+- o arquivo que você passa ao `--svg`.
+
+O deck não escreve em nenhum arquivo do Claude Code. Os programas que ele roda por você (`claude`,
+`agy`, `tailscale` e o `cargo`, que instala o vitals e compila uma atualização) gravam os arquivos
+deles.
 
 ## Desenvolvimento
 
@@ -897,6 +912,12 @@ cargo fmt --check
 
 O CI roda os três, e o `shellcheck .github/release.sh`, em todo PR e na `main`, no `ubuntu-latest`
 do GitHub. Um PR se abre com o `gh pr create`.
+
+O workflow Audit (`.github/workflows/audit.yml`) passa o `cargo audit` no `Cargo.lock`, atrás dos
+avisos do [RustSec](https://rustsec.org). Ele roda no PR e no push para a `main` que mudam o
+`Cargo.toml` ou o `Cargo.lock`, e toda segunda. Falha com vulnerabilidade ou aviso `unsound`; os
+outros avisos (versão retirada do crates.io, pacote sem manutenção) só aparecem no log. Não é
+exigido para o merge: um aviso novo não segura um PR que não mexe em dependência.
 
 As imagens deste manual e do README vêm dos dados de demonstração dos testes: três contas,
 ana@acme.dev, ana@acme.ai e ana@acme.io, e as sessões inventadas delas.
@@ -922,14 +943,16 @@ gravam nada, nem o tema de `--theme`: uma foto da tela é uma olhada, não uma m
 ### Publicar uma versão
 
 Cada merge na `main` publica uma versão sozinha. O workflow Release
-(`.github/workflows/release.yml`) tem três jobs:
+(`.github/workflows/release.yml`) tem quatro jobs:
 
-1. **`tag`** roda o `.github/release.sh`, que cria a tag `vX.Y.Z`, a envia ao GitHub e passa a
+1. **`check`** compila o deck da merge e confere que o `--version` diz a versão do `Cargo.toml`,
+   antes de existir tag.
+2. **`tag`** roda o `.github/release.sh`, que cria a tag `vX.Y.Z`, a envia ao GitHub e passa a
    versão aos jobs seguintes. Um deck que compila (outro sistema, sem o `curl`) já a instala.
-2. **`deck`** compila o deck da tag num contêiner `ubuntu:22.04`, para rodar em todo Linux com
+3. **`deck`** compila o deck da tag num contêiner `ubuntu:22.04`, para rodar em todo Linux com
    glibc 2.34 ou mais nova, e sobe o `deck-x86_64-linux` e o `deck-x86_64-linux.sha256` como
    artefato. O `DECK_RELEASE` do build diz ao deck que ele é de release, e que se atualiza sozinho.
-3. **`publish`** cria a release do GitHub da tag com os arquivos do artefato, e a partir daí o
+4. **`publish`** cria a release do GitHub da tag com os arquivos do artefato, e a partir daí o
    `deck update` a baixa.
 
 A trava `release` cobre só o job `tag`: a tag da merge seguinte sai enquanto o deck da anterior
@@ -944,15 +967,19 @@ compila.
   dela, `chore: Release vX.Y.Z`: a merge com o `Cargo.toml` e o `Cargo.lock` na versão nova. Como a
   `main` só aceita PR, esse commit fica fora dela, preso à tag, e o `Cargo.toml` da `main` continua
   na última versão que um PR escreveu.
-- **Conferências.** Antes de enviar a tag, o CI compila o deck e confere que o `--version` diz a
-  versão nova, como o `deck update` confere antes da troca. As merges são publicadas uma por vez, e
-  rodar o workflow de novo numa merge que já está numa versão não publica nada.
+- **Conferências.** Antes da tag, o job `check` compila o deck da merge e confere o `--version`, e
+  o `release.sh` confere que o `Cargo.toml` diz a versão nova e que o `Cargo.lock` combina com ele.
+  Depois da tag, o job `deck` confere que o deck compilado diz a versão dela, como o `deck update`
+  confere antes da troca; se não disser, a release não sai, e a merge seguinte publica outra
+  versão. Nenhum job que grava no repositório compila, porque compilar roda o código das
+  dependências. As merges são publicadas uma por vez, e rodar o workflow de novo numa merge que já
+  está numa versão não publica nada.
 
 `.github/release.sh --dry-run` diz, sem publicar nada, o que a merge em que você está publicaria.
 Antes de escolher, o script busca as tags do `origin`, porque o `git pull` não traz as que ficam
 num commit próprio, fora da `main`. Se não conseguir buscar (sem rede, por exemplo), ele avisa e
-escolhe entre as tags que o clone já tem. `cargo test --test release` confere a escolha da versão
-em repositórios de teste.
+escolhe entre as tags que o clone já tem. `cargo test --test release` confere, em repositórios de
+teste, a escolha da versão e que publicar não compila nada.
 `cargo test --test update -- --ignored` roda tudo de verdade: merges num repositório local, o
 `release.sh` publicando as versões e o `deck update` instalando a mais nova numa cópia do deck numa
 pasta temporária, sem tocar no deck instalado.

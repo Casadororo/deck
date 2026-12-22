@@ -121,7 +121,7 @@ pub fn auto(dir: &Path, on: &dyn Fn() -> bool, said: &Sender<String>) {
         return;
     };
     let ours = modified(&installed);
-    let _ = fs::create_dir_all(dir);
+    let _ = crate::saved::create_dir(dir);
     while ours.is_some() && modified(&installed) == ours {
         if on() && due(&dir.join("update"), SystemTime::now()) {
             let _ = quietly(&installed, &dir.join("update.log"));

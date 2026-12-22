@@ -1,6 +1,7 @@
-//! .github/release.sh, the version each merge into main publishes, run with --dry-run on
-//! repositories made here: which version, and on which commit. The real run, which also builds
-//! deck, commits, tags and pushes, is the ignored test in tests/update.rs.
+//! .github/release.sh, the version each merge into main publishes, run on repositories made
+//! here: with --dry-run, which version and on which commit; for real, on a crate of nothing, that
+//! it builds nothing. The real run on deck itself, which `deck update` then installs, is the
+//! ignored test in tests/update.rs.
 
 mod common;
 
@@ -27,13 +28,17 @@ fn raise(dir: &Path, version: &str) {
     commit(dir, &format!("deck {version}"));
 }
 
+/// `.github/release.sh`, to run in `dir`.
+fn release_in(dir: &Path) -> Command {
+    let mut command =
+        Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/release.sh"));
+    command.current_dir(dir);
+    command
+}
+
 /// What `.github/release.sh --dry-run` says in `dir`.
 fn dry_run(dir: &Path) -> Output {
-    Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/release.sh"))
-        .arg("--dry-run")
-        .current_dir(dir)
-        .output()
-        .unwrap()
+    release_in(dir).arg("--dry-run").output().unwrap()
 }
 
 /// What it would publish in `dir`, which it must say without failing.
@@ -225,5 +230,59 @@ fn a_version_not_like_1_2_3_is_refused() {
         text(&output.stdout),
         "::error::The version in Cargo.toml, 0.3.0-rc.1, is not like 1.2.3\n"
     );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn publishing_builds_nothing_and_takes_only_a_cargo_lock_that_goes_with_cargo_toml() {
+    let dir = scratch("release-unbuilt");
+    let origin = dir.join("origin.git");
+    git(&dir, &["init", "-q", "--bare", &origin.to_string_lossy()]);
+    let work = dir.join("work");
+    deck_at(&work, "0.2.0");
+    // The crate says its version, as deck does, and a build would run its build.rs, which
+    // leaves its mark.
+    fs::write(
+        work.join("src/main.rs"),
+        "fn main() { println!(\"deck {}\", env!(\"CARGO_PKG_VERSION\")) }\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("build.rs"),
+        "fn main() { std::fs::write(\"built\", \"\").unwrap(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"deck\"\nversion = \"0.2.0\"\n",
+    )
+    .unwrap();
+    git(&work, &["add", "-A"]);
+    commit(&work, "feat: Something new");
+    git(&work, &["tag", "v0.2.0", "HEAD~1"]);
+    git(
+        &work,
+        &["remote", "add", "origin", &origin.to_string_lossy()],
+    );
+    let outputs = dir.join("outputs");
+    let publish = || {
+        release_in(&work)
+            .env("GITHUB_OUTPUT", &outputs)
+            .env_remove("GITHUB_STEP_SUMMARY")
+            .output()
+            .unwrap()
+    };
+
+    let output = publish();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!work.join("built").exists(), "it built the crate");
+    assert_eq!(git(&origin, &["tag", "--list"]), "v0.2.1\n");
+    assert_eq!(fs::read_to_string(&outputs).unwrap(), "version=0.2.1\n");
+
+    // The next merge raises Cargo.toml and leaves Cargo.lock behind.
+    git(&work, &["checkout", "-q", "main"]);
+    raise(&work, "0.3.0");
+    assert!(!publish().status.success());
+    assert_eq!(git(&origin, &["tag", "--list"]), "v0.2.1\n", "no tag");
     fs::remove_dir_all(&dir).unwrap();
 }
