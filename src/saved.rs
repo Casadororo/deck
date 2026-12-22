@@ -6,7 +6,7 @@
 //! killed, which `X` brings back, are in `killed`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::agy::Provider;
 use crate::theme::{THEMES, find};
@@ -18,6 +18,19 @@ pub fn dir() -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
         .or_else(|| crate::agy::home_dir().map(|home| home.join(".config")))?;
     Some(base.join("deck"))
+}
+
+/// Makes deck's folder `dir`, and on Unix leaves it to its owner alone, also one an earlier deck
+/// made with the system's umask. Only that folder: never a parent. Where it cannot be tightened,
+/// writing in it goes on.
+pub fn create_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 /// The files in deck's folder: `theme`, the name of the theme in use, `tabs`, the tabs in their
@@ -398,7 +411,7 @@ impl Saved {
         let path = dir.join(file);
         let temp = dir.join(format!(".{file}-{}", std::process::id()));
         let write = || -> std::io::Result<()> {
-            fs::create_dir_all(dir)?;
+            create_dir(dir)?;
             fs::write(&temp, format!("{value}\n"))?;
             fs::rename(&temp, &path)
         };
@@ -487,6 +500,29 @@ pub mod tests {
             .status()
             .unwrap();
         assert!(installed.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decks_folder_is_its_owners_alone_also_one_already_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let home = scratch("folder-mode");
+        let dir = home.join("deck");
+        fs::create_dir_all(&dir).unwrap();
+        for folder in [&home, &dir] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let saved = Saved {
+            dir: Some(dir.clone()),
+        };
+        saved.save_claude(true).unwrap();
+        assert_eq!((mode(&dir), mode(&home)), (0o700, 0o775));
+
+        fs::remove_dir_all(&dir).unwrap();
+        saved.save_claude(true).unwrap();
+        assert_eq!((mode(&dir), mode(&home)), (0o700, 0o775));
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

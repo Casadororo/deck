@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use sysinfo::{Pid, System};
+use sysinfo::System;
 
 use crate::fleet::{Usage, Window};
 use crate::scan::{Activity, parse_iso};
@@ -208,7 +208,7 @@ pub struct Daemon {
     pub csrf_token: String,
 }
 
-/// Live daemons in `<dir>/daemon/*.json` whose PIDs are currently running on this machine,
+/// Live daemons in `<dir>/daemon/*.json` whose PIDs are an `agy` running on this machine,
 /// prioritizing the shared `cli-server.json` daemon first and most recently written next,
 /// deduplicated by `(pid, port)`.
 pub fn daemons(dir: &Path, system: &System) -> Vec<Daemon> {
@@ -231,8 +231,8 @@ pub fn daemons(dir: &Path, system: &System) -> Vec<Daemon> {
             if port == 0 || csrf_token.is_empty() {
                 return None;
             }
-            let pid_u32 = u32::try_from(pid).ok()?;
-            system.process(Pid::from_u32(pid_u32))?;
+            // A daemon file that outlived its agy may name a PID that is another program's now.
+            crate::agents::identity_for(system, pid, Provider::Agy)?;
             let is_shared = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -1261,7 +1261,8 @@ pub fn activity(
 }
 
 /// Discovers conversation IDs present in `<dir>` across live daemons, `conversations/*.db`, and
-/// `brain/*/`.
+/// `brain/*/`. Every id deck acts on comes from here, and goes to `agy`'s command line and into a
+/// file name: one that is not an id (`agents::valid`) is left out.
 pub fn conversation_ids(dir: &Path, live: &HashMap<String, LiveConversation>) -> Vec<String> {
     let mut ids: HashSet<String> = live.keys().cloned().collect();
     if let Ok(entries) = fs::read_dir(dir.join("conversations")) {
@@ -1285,7 +1286,10 @@ pub fn conversation_ids(dir: &Path, live: &HashMap<String, LiveConversation>) ->
             }
         }
     }
-    let mut list: Vec<String> = ids.into_iter().collect();
+    let mut list: Vec<String> = ids
+        .into_iter()
+        .filter(|id| crate::agents::valid(id))
+        .collect();
     list.sort();
     list
 }
@@ -1323,10 +1327,89 @@ fn clean_text(value: &Value, key: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::saved::tests::scratch;
     use std::net::TcpListener;
+
+    /// A process that passes for an `agy` daemon: this test binary again, under the name `agy`,
+    /// waiting on its input. Killed when dropped.
+    pub(crate) struct StandIn(std::process::Child);
+
+    impl StandIn {
+        pub(crate) fn start(dir: &Path) -> Self {
+            fs::create_dir_all(dir).unwrap();
+            let program = dir.join(format!("agy{}", std::env::consts::EXE_SUFFIX));
+            let this = std::env::current_exe().unwrap();
+            if fs::hard_link(&this, &program).is_err() {
+                fs::copy(&this, &program).unwrap();
+            }
+            loop {
+                let spawned = Command::new(&program)
+                    .args(["--exact", "agy::tests::stands_in_for_agy"])
+                    .env("DECK_STAND_IN", "1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                match spawned {
+                    // A copy just written, still open in a child another test forked meanwhile.
+                    Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    child => return Self(child.unwrap()),
+                }
+            }
+        }
+
+        pub(crate) fn pid(&self) -> u64 {
+            u64::from(self.0.id())
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// What `StandIn` runs; in the suite it does nothing.
+    #[test]
+    fn stands_in_for_agy() {
+        if std::env::var_os("DECK_STAND_IN").is_some() {
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        }
+    }
+
+    #[test]
+    fn a_conversation_whose_id_is_not_one_is_left_out_and_the_others_stay() {
+        let dir = scratch("agy-ids");
+        let real = "3363ffb1-c662-4ab0-a3d2-1e9c888aad96";
+        for sub in ["conversations", "brain"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        fs::write(dir.join("conversations").join(format!("{real}.db")), b"").unwrap();
+        fs::write(dir.join("conversations").join("--all.db"), b"").unwrap();
+        fs::create_dir_all(dir.join("brain").join("a b")).unwrap();
+        let live = ["c1", "../../escaped", "-x"]
+            .into_iter()
+            .map(|id| {
+                let conversation = LiveConversation {
+                    title: None,
+                    summary: None,
+                    run_state: "RUN_STATE_IDLE".into(),
+                    archived: false,
+                    created: None,
+                    updated: None,
+                    pid: 1,
+                };
+                (id.to_string(), conversation)
+            })
+            .collect();
+        assert_eq!(conversation_ids(&dir, &live), [real, "c1"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_agy_usage_json_into_five_hour_and_weekly_windows() {
@@ -1601,7 +1684,15 @@ mod tests {
         let dir = scratch("agy-cli-server-daemons");
         let daemon_dir = dir.join("daemon");
         fs::create_dir_all(&daemon_dir).unwrap();
-        let pid = u64::from(std::process::id());
+        let agy = StandIn::start(&dir);
+        let pid = agy.pid();
+        // A PID that is running but is not agy's: this test's.
+        fs::write(
+            daemon_dir.join("cli_63000.json"),
+            json!({"pid": std::process::id(), "httpPort": 63000, "csrfToken": "stale-tok"})
+                .to_string(),
+        )
+        .unwrap();
         // Shared server writes both cli-server.json (with "port") and cli_<port>.json (with "httpPort").
         fs::write(
             daemon_dir.join("cli-server.json"),

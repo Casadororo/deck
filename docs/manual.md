@@ -335,8 +335,9 @@ Em cima fica a linha do deck, com quantas sessões esperam você e quantas traba
 
 Sem o vitals no `PATH`, a aba aparece apagada, e o `2` pergunta se você quer instalá-lo, com uma
 foto dele, de números inventados. O `y` roda
-`cargo install --locked --git https://github.com/victorlcampos/vitals`, como o README dele ensina,
-sem travar o deck: quando termina, a aba acende e abre, e se não deu, o rodapé diz o erro do cargo.
+`cargo install --locked --git https://github.com/victorlcampos/vitals --rev 83daf18f4092e33fcc21c836c485b51c781438eb`,
+que é o vitals 0.2.0, preso pelo commit, porque uma tag pode mudar de lugar. O deck não trava
+enquanto isso: quando termina, a aba acende e abre, e se não deu, o rodapé diz o erro do cargo.
 Outra tecla fecha a pergunta, e uma instalação em andamento segue.
 
 ![A aba agents numa tela de 150 x 34 com a aba vitals apagada na linha de cima e, no meio, a pergunta: o que o vitals mostra, uma foto dele com CPU, memória, swap, discos e os limites do Claude e do Codex, e embaixo «O vitals não está instalado. Instalar?», com y instala com cargo install e outra tecla fecha](vitals-offer.png)
@@ -748,8 +749,9 @@ mais próxima da paleta de 256.
 
 O disco local e os processos das sessões; com a aba agents aberta, o endereço do uso do Claude
 Code, com o login de cada conta; e o GitHub, pelo `gh` da máquina, para o estado dos PRs. O deck
-só lê: nada do que ele lê é gravado de volta, e numa sessão ele só age pelo próprio `claude`
-(`claude --bg`, `claude attach`, `claude rm`, `claude stop`, `claude respawn`), quando você pede.
+lê as sessões e age nelas pelo próprio `claude` (`claude --bg`, `claude attach`, `claude rm`,
+`claude stop`, `claude respawn`) ou `agy`, quando você pede. O que ele grava fora da pasta dele
+está em [Estado salvo](#estado-salvo).
 
 - **Sessões.** `<conta>/sessions/<pid>.json` e `<conta>/jobs/<id>/state.json` de cada conta, a cada
   2 s: nome, pasta, estado e o pedido de aprovação de cada sessão, as que o `claude agents` da
@@ -875,11 +877,24 @@ As suas escolhas ficam em `~/.config/deck/` (ou `$XDG_CONFIG_HOME/deck/`), cada 
   ao ligá-lo. O systemd do usuário o liga pela pasta do deck, e o `Enter` que o desliga tira essa
   ligação.
 
+Na mesma pasta ficam as leituras do uso das contas (`usage`), a hora em que um deck conferiu a
+versão mais nova (`update`) e como foi (`update.log`). No Unix, o deck deixa a pasta aberta só para
+o dono (`0700`), também a que já existia; o `~/.config` fica como está.
+
 `--print` e `--svg` mostram o tema, a aba, o painel de detalhes e as teclas gravados, a tela que o
-deck abriria, mas não gravam nada. Nada mais é gravado, fora o próprio executável, que o
-`deck update` e o deck aberto trocam, e, na mesma pasta, as leituras do uso das contas (`usage`), a
-hora em que um deck conferiu a versão mais nova (`update`) e como foi (`update.log`). O deck não
-escreve em nenhum arquivo do Claude Code.
+deck abriria, mas não gravam nada na pasta.
+
+Fora dela, o próprio deck só grava:
+
+- o `annotations/<id>.pbtxt` de uma conversa do `agy`, quando você a renomeia, ou a traz de volta
+  com o `X`, e nenhum servidor do `agy` responde;
+- o próprio executável, que o `deck update` e o deck aberto trocam (o novo é baixado ao lado dele,
+  ou compilado na pasta temporária do sistema);
+- o arquivo que você passa ao `--svg`.
+
+O deck não escreve em nenhum arquivo do Claude Code. Os programas que ele roda por você (`claude`,
+`agy`, `tailscale` e o `cargo`, que instala o vitals e compila uma atualização) gravam os arquivos
+deles.
 
 ## Desenvolvimento
 

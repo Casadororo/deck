@@ -1898,10 +1898,11 @@ mod tests {
             );
             let _ = sock.write_all(resp.as_bytes());
         });
+        let agy = crate::agy::tests::StandIn::start(&dir);
         fs::write(
             dir.join("daemon").join(format!("cli_{port}.json")),
             serde_json::json!({
-                "pid": std::process::id(),
+                "pid": agy.pid(),
                 "httpPort": port,
                 "csrfToken": "tok-scan"
             })
