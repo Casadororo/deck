@@ -1,0 +1,7 @@
+# The workflows pin every action by commit, which gets no fix by itself.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
