@@ -357,28 +357,61 @@ no `Ctrl+D`, em Abas, e ela ganha um número na linha de cima.
 
 A aba só liga e desliga o [ttyd](https://github.com/tsl0922/ttyd), que mostra um programa do
 terminal numa página da web. O `Enter` grava um serviço do usuário no systemd, na pasta do deck, e o
-liga. Esse serviço roda o ttyd, que escuta só este computador e abre um deck novo para cada página
-que se conecta, com as mesmas sessões, grupos e configurações, porque o deck guarda tudo em disco.
+liga. Esse serviço roda o ttyd, que não abre porta nenhuma: escuta num socket Unix (um arquivo no
+lugar da porta), numa pasta que só o seu usuário abre. Ele abre um deck novo para cada página que
+se conecta, com as mesmas sessões, grupos e configurações, porque o deck guarda tudo em disco.
 Fechar a página fecha só o deck dela. O serviço segue ligado quando o deck que o ligou fecha, e volta
 sozinho depois que o computador reinicia, quando você entra na sua conta.
 
-![A aba ttyd desligada numa tela de 118 x 30: ● desligado, ttyd · beta, e ⏎ liga o ttyd, e o deck abre no navegador de outro computador, pelo Tailscale, só nos seus aparelhos; embaixo, ⏎ ligar o ttyd](ttyd.png)
+![A aba ttyd desligada numa tela de 118 x 30: ● desligado, ttyd · beta, e ⏎ liga o ttyd, e o deck abre no navegador de outro computador, pelo Tailscale. Não há senha: alcança a página quem as regras de acesso da sua tailnet deixarem, e quem tem conta neste computador; embaixo, ⏎ ligar o ttyd](ttyd.png)
 
-Se o computador tem o [Tailscale](https://tailscale.com), o `Enter` também publica a página na porta
-8443 da sua rede do Tailscale, que só os seus aparelhos alcançam, e a aba mostra o endereço. No outro
-computador, entre no Tailscale com a mesma conta e abra esse endereço. Abra-o como aplicativo, pelo
-ícone de instalar da barra do Chrome, para atalhos como `Ctrl+K` e `Ctrl+P` irem ao deck, e não ao
-navegador. O ttyd só aceita conexões de páginas do próprio endereço, então um site aberto no seu
-navegador não consegue digitar no deck.
+Se o computador tem o [Tailscale](https://tailscale.com), o `Enter` também publica a página, com
+HTTPS, na porta 8443 da sua tailnet (a sua rede do Tailscale), e a aba mostra o endereço. No outro
+computador, entre no Tailscale e abra esse endereço. Abra-o como aplicativo, pelo ícone de instalar
+da barra do Chrome, para atalhos como `Ctrl+K` e `Ctrl+P` irem ao deck, e não ao navegador. Sem o
+Tailscale, não há endereço para abrir.
 
-![A aba ttyd ligada: ● ligado e o endereço https://ana-desktop.tail1a2b3c.ts.net:8443, e Abra esse endereço no navegador do outro computador; embaixo, ⏎ desligar o ttyd](ttyd-on.png)
+**Quem alcança a página.** Ela não pede senha, e quem a abre usa o seu terminal, porque o deck cria
+abas que rodam comandos. Numa tailnet só sua, alcançam a página os seus aparelhos. **Numa tailnet
+com mais pessoas, alcança a página quem as regras de acesso dela permitirem**, não só você. Quem tem
+conta neste computador também a alcança, pelo mesmo endereço. Ligue a aba só se confia em todos
+eles. Um site aberto num navegador não consegue digitar no deck: o ttyd só aceita conexões de
+páginas do próprio endereço.
 
-O `Enter` de novo desliga o serviço e tira a página do Tailscale. O deck que o navegador abre não tem
-a aba ttyd, porque desligá-la de lá fecharia a própria página.
+![A aba ttyd ligada: ● ligado e o endereço https://ana-desktop.tail1a2b3c.ts.net:8443, e Abra esse endereço no navegador do outro computador, com o aviso de que não há senha e de quem alcança a página; embaixo, ⏎ desligar o ttyd](ttyd-on.png)
+
+O `Enter` de novo desliga o serviço e tira a página do Tailscale. Se o Tailscale não responder, o
+deck diz que a página pode seguir publicada: confira com `tailscale serve status`. O deck que o
+navegador abre não tem a aba ttyd, porque desligá-la de lá fecharia a própria página.
+
+Quem ligou a aba numa versão anterior segue com o serviço antigo, numa porta sem senha
+(`127.0.0.1:7681`), até desligar e ligar de novo. A aba avisa.
 
 Precisa do ttyd no `PATH` (no Ubuntu, `sudo apt install ttyd`) e do systemd, então funciona só no
-Linux. O pacote do Ubuntu liga, ao instalar, um serviço próprio na mesma porta 7681, com uma tela de
-login. Desligue-o antes com `sudo systemctl disable --now ttyd`, ou o da aba não sobe.
+Linux. O pacote do Ubuntu liga, ao instalar, um serviço próprio na porta 7681, com uma tela de
+login. A aba não usa esse serviço; se ele não tem outro uso, desligue-o com
+`sudo systemctl disable --now ttyd`.
+
+**Quando o Tailscale recusa.** Publicar um socket pede mais do Tailscale do que publicar uma porta,
+e ele pode recusar mesmo ao operador dele. O ttyd fica ligado, e a aba mostra o comando, que você
+roda uma vez, noutro terminal:
+
+```sh
+sudo tailscale serve --bg --tls-terminated-tcp=8443 unix:$XDG_RUNTIME_DIR/deck-ttyd/ttyd.sock
+```
+
+Depois, saia da aba e volte: ela mostra o endereço. A publicação continua depois de reiniciar o
+computador. Desligar a aba a tira, então ligar de novo pede o comando outra vez. O deck nunca roda
+`sudo`.
+
+![A aba ttyd ligada sem publicação: O ttyd está ligado, mas o Tailscale não publica a página, e embaixo o comando sudo tailscale serve, com o caminho do socket; no rodapé, ⏎ desligar o ttyd](ttyd-publish.png)
+
+**Os seus outros sites no `tailscale serve`.** O Tailscale confere a configuração inteira a cada
+mudança. Com a página do deck publicada, mudar qualquer outro site com `tailscale serve` ou
+`tailscale funnel` pode pedir `sudo` também. Desligar a aba não pede quando os outros sites são de
+porta comum; se o Tailscale recusar, o deck mostra o comando para tirar a página.
+
+Os certificados HTTPS precisam estar ligados na tailnet (no painel do Tailscale, em DNS).
 
 ## Suas abas: um comando do terminal numa aba
 
@@ -905,8 +938,8 @@ Fora dela, o próprio deck só grava:
 - o arquivo que você passa ao `--svg`.
 
 O deck não escreve em nenhum arquivo do Claude Code. Os programas que ele roda por você (`claude`,
-`agy`, `tailscale` e o `cargo`, que instala o vitals e compila uma atualização) gravam os arquivos
-deles.
+`agy`, `tailscale`, `ttyd` e o `cargo`, que instala o vitals e compila uma atualização) gravam os
+arquivos deles: o socket do `ttyd` fica numa pasta que o systemd cria em `/run/user/<uid>/`.
 
 ## Desenvolvimento
 
