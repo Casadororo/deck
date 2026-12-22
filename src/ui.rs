@@ -5461,6 +5461,25 @@ pub(crate) mod tests {
             });
             picture(name, &shown, size, dir.as_deref());
         }
+        // Ctrl+R on a session that asks for permission: the footer says deck typed nothing.
+        let mut asking = fleet_view(&fleet_snap, &accounts, Some(&boleto));
+        (asking.palette, asking.claude, asking.keys) = (tokyo, true, own());
+        asking.message =
+            Some("não digitei nada em boleto vencido: a tela dela não mostra o prompt vazio");
+        let mut parser = vt100::Parser::new(31, 74, 0);
+        parser.process(
+            " Bash command\r\n rm -r tmp/boletos\r\n Apaga os boletos gerados no teste\r\n\r\n \
+             Do you want to proceed?\r\n \x1b[36m❯ 1. Yes\x1b[0m\r\n   2. No\r\n\r\n \
+             \x1b[2mesc to cancel\x1b[0m"
+                .as_bytes(),
+        );
+        asking.agent = Some(AgentPane {
+            provider: crate::agy::Provider::Claude,
+            screen: parser.screen(),
+            name: "boleto vencido",
+            focused: false,
+        });
+        picture("split-refused-150x34", &asking, (150, 34), dir.as_deref());
         // Narrower, the words of the states give the tabs room on the top line.
         let mut narrow = fleet_view(&fleet_snap, &accounts, Some(&boleto));
         (narrow.palette, narrow.claude, narrow.keys) = (tokyo, true, own());
