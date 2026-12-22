@@ -926,8 +926,8 @@ Fora dela, o próprio deck só grava:
 - o arquivo que você passa ao `--svg`.
 
 O deck não escreve em nenhum arquivo do Claude Code. Os programas que ele roda por você (`claude`,
-`agy`, `tailscale` e o `cargo`, que instala o vitals e compila uma atualização) gravam os arquivos
-deles.
+`agy`, `tailscale`, `ttyd` e o `cargo`, que instala o vitals e compila uma atualização) gravam os
+arquivos deles: o socket do `ttyd` fica numa pasta que o systemd cria em `/run/user/<uid>/`.
 
 ## Desenvolvimento
 

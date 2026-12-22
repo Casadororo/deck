@@ -140,8 +140,9 @@ Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · 
     beside it, or built in the system's temporary folder);
   - the file you name with `--svg`.
 
-  The programs it runs for you (`claude`, `agy`, `tailscale`, and `cargo`, which installs vitals
-  and builds an update) write their own files.
+  The programs it runs for you (`claude`, `agy`, `tailscale`, `ttyd`, and `cargo`, which installs
+  vitals and builds an update) write their own files: the socket of `ttyd` goes in a folder that
+  systemd makes in `/run/user/<uid>/`.
 
 ## Development
 
