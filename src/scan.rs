@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::agy::Provider;
+use crate::moves::github_name;
 
 /// A shell left running for longer than this, its session's turn over, is worth a look.
 const LONG_SHELL: u64 = 30 * 60;
@@ -959,7 +960,9 @@ pub fn pull_requests(text: &str) -> Vec<String> {
         };
         let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
         let link = format!("https://github.com/{owner}/{repo}/pull/{number}");
-        if !number.is_empty() && !links.contains(&link) {
+        // Anyone writes the text: a PR's comment, a page the session read.
+        let named = github_name(owner) && github_name(repo);
+        if named && !number.is_empty() && !links.contains(&link) {
             links.push(link);
         }
     }
@@ -1041,14 +1044,7 @@ fn github_repo(remote: &str) -> Option<String> {
     let (_, path) = remote.split_once("github.com")?;
     let path = path.get(1..)?.trim_end_matches('/');
     let (owner, repo) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
-    let fine = |word: &str| {
-        !word.is_empty()
-            && !word.starts_with('-')
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-    };
-    (fine(owner) && fine(repo)).then(|| format!("{owner}/{repo}"))
+    (github_name(owner) && github_name(repo)).then(|| format!("{owner}/{repo}"))
 }
 
 /// When the account's limit turns, as the transcript's last line about a stop at it says, in Unix
@@ -1743,6 +1739,22 @@ mod tests {
                 "https://github.com/acme/design-hub/pull/13",
                 "https://github.com/org/app/pull/7"
             ]
+        );
+    }
+
+    #[test]
+    fn a_link_with_more_than_a_name_in_it_is_no_pull_request() {
+        for bad in ["a&b", "a b", "a\"b", "a'b", "a|b", "a^b", "a%b", "-a"] {
+            for link in [
+                format!("https://github.com/{bad}/app/pull/1"),
+                format!("https://github.com/acme/{bad}/pull/1"),
+            ] {
+                assert_eq!(pull_requests(&link), Vec::<String>::new(), "{link}");
+            }
+        }
+        assert_eq!(
+            pull_requests("Veja (https://github.com/a-c.me_1/my.app-2_x/pull/12), e \"só\"."),
+            ["https://github.com/a-c.me_1/my.app-2_x/pull/12"]
         );
     }
 
