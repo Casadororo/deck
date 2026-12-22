@@ -1842,8 +1842,8 @@ impl App {
                     self.embed.as_mut().filter(|embed| embed.id == draft.id),
                 ) {
                     (agy::Provider::Claude, Some(embed)) => {
-                        agents::type_rename(embed, &name);
-                        self.message = Some(said);
+                        let typed = agents::type_rename(embed, &name);
+                        self.message = Some(typed.map_or_else(|why| why, |()| said));
                     }
                     _ => {
                         let rename = agents::Session::Rename {
@@ -2912,16 +2912,21 @@ impl App {
             return;
         };
         let (id, _) = self.agents.resumes.remove(at);
-        if let Some(session) = self
-            .snap
-            .sessions
-            .iter()
-            .find(|session| session.id == id)
-            .cloned()
-        {
-            let said = format!("o limite zerou: retomando {} com “continue”…", session.name);
-            self.message = self.run_session(continued(&session), said);
+        let Some(session) = self.snap.sessions.iter().find(|session| session.id == id) else {
+            self.message = Some(format!("{id} saiu da lista: não retomei"));
+            return;
+        };
+        // Since scheduled, it may have gone on, or stopped to ask you something.
+        if session.limited.is_none() {
+            self.message = Some(format!(
+                "{} não está mais parada no limite: não retomei",
+                session.name
+            ));
+            return;
         }
+        let session = session.clone();
+        let said = format!("o limite zerou: retomando {} com “continue”…", session.name);
+        self.message = self.run_session(continued(&session), said);
     }
 
     /// A session started or brought back on a thread of its own: the footer says so, and then
@@ -5074,6 +5079,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn renaming_the_session_open_beside_the_list_types_only_into_its_prompt() {
+        use crate::agents::tests::{PERMISSION, PROMPT, showing, typed_into};
+        let dir = scratch("rename-pane");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = open(&dir);
+        fleet(&mut app);
+        press(&mut app, KeyCode::Char('1'));
+        app.picked = Some(ui::fleet::Pick::Session(
+            app.accounts[0].dir.clone(),
+            "b2".into(),
+        ));
+        let program = dir.join("claude");
+        let typed = dir.join("typed");
+        let refused = "não digitei nada em relatório: a tela dela não mostra o prompt vazio";
+        for (screen, said, wanted) in [
+            (PERMISSION, refused, ""),
+            (
+                PROMPT,
+                "«relatório» agora se chama «relatório 2»",
+                "/rename relatório 2\r",
+            ),
+        ] {
+            showing(&program, screen, &typed);
+            let command = portable_pty::CommandBuilder::new(&program);
+            let mut embed = embed::Embed::spawn(command, "b2", "relatório", (30, 100)).unwrap();
+            embed.focused = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !embed.screen().contents().contains('❯') {
+                assert!(std::time::Instant::now() < deadline, "nothing drawn");
+                embed.pump();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            app.embed = Some(embed);
+            app.press(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+            typing(&mut app, " 2");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.message.as_deref(), Some(said));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(typed_into(&typed, wanted), wanted);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn each_number_shows_its_tab_and_deck_opens_in_the_last_one() {
         let dir = scratch("tabs");
@@ -5789,6 +5839,28 @@ mod tests {
         assert!(
             said.starts_with("Continue") && said.contains("id: \"a1\""),
             "{said}"
+        );
+        // Scheduled, and since then it went on, or asks you something: nothing is typed.
+        sessions[1].limited = Some(scan::now() + 3600);
+        read_again(&mut app, sessions.clone());
+        app.act(keys::Action::Resume);
+        app.agents.resumes[0].1 = scan::now() - 120;
+        sessions[1].limited = None;
+        read_again(&mut app, sessions.clone());
+        app.due();
+        assert!(app.agents.resumes.is_empty() && app.starting.is_none());
+        let said = app.message.clone().unwrap();
+        assert!(
+            said.ends_with("não está mais parada no limite: não retomei"),
+            "{said}"
+        );
+        // Or it left the list.
+        app.agents.resumes.push(("gone".into(), scan::now() - 120));
+        app.due();
+        assert!(app.starting.is_none());
+        assert_eq!(
+            app.message.as_deref(),
+            Some("gone saiu da lista: não retomei")
         );
         // The limit already turned: R continues it now.
         sessions[1].limited = Some(scan::now() - 10);

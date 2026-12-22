@@ -234,7 +234,7 @@ impl Session {
             }
             Self::Continue { id, dir } => {
                 let mut attach = attached(claude, id, dir)?;
-                type_line(&mut attach, "continue");
+                type_line(&mut attach, "continue")?;
                 settle(&mut attach, Duration::from_secs(3), false);
                 Ok(format!("{id} retomada com “continue”"))
             }
@@ -312,7 +312,7 @@ fn resume(
 /// would: once Claude Code drew its prompt, and the attach leaves once it took the name.
 fn rename(claude: &str, id: &str, dir: &Path, name: &str) -> Result<(), String> {
     let mut attach = attached(claude, id, dir)?;
-    type_rename(&mut attach, name);
+    type_rename(&mut attach, name)?;
     settle(&mut attach, Duration::from_secs(3), false);
     Ok(())
 }
@@ -339,17 +339,44 @@ fn attached(claude: &str, id: &str, dir: &Path) -> Result<crate::embed::Embed, S
 }
 
 /// Claude Code's `/rename <name>`, typed into its terminal.
-pub fn type_rename(attach: &mut crate::embed::Embed, name: &str) {
-    type_line(attach, &format!("/rename {name}"));
+pub fn type_rename(attach: &mut crate::embed::Embed, name: &str) -> Result<(), String> {
+    type_line(attach, &format!("/rename {name}"))
 }
 
-/// A line typed into Claude Code's prompt, and Enter.
-fn type_line(attach: &mut crate::embed::Embed, line: &str) {
+/// A line typed into Claude Code's empty prompt, and Enter. With anything else on the screen,
+/// not one letter: everything deck types into a session goes through here.
+fn type_line(attach: &mut crate::embed::Embed, line: &str) -> Result<(), String> {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    // What the program already wrote, so the screen read is its latest.
+    attach.pump();
+    if !at_prompt(attach.screen()) {
+        return Err(format!(
+            "não digitei nada em {}: a tela dela não mostra o prompt vazio",
+            attach.name
+        ));
+    }
     for c in line.chars() {
         attach.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
     attach.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    Ok(())
+}
+
+/// Whether the terminal waits at Claude Code's empty prompt: the cursor two columns into a line
+/// that starts with `❯`, between the two rules of the input box (the one above may carry the
+/// session's name, and then only ends as a rule). A menu also marks its choice with `❯`, but
+/// indented, and there one digit picks an option, with no Enter. The prompt is what is looked
+/// for, not the menus: a screen deck does not know is not typed into.
+fn at_prompt(screen: &vt100::Screen) -> bool {
+    let (row, col) = screen.cursor_position();
+    let lines: Vec<String> = screen.rows(0, screen.size().1).collect();
+    let line = |at: usize| lines.get(at).map_or("", |line| line.trim_end());
+    let row = usize::from(row);
+    col == 2
+        && row > 0
+        && line(row).starts_with('❯')
+        && line(row - 1).ends_with('─')
+        && line(row + 1).starts_with('─')
 }
 
 /// Until the terminal has been quiet a moment after it drew something (with `prompt`, Claude
@@ -485,7 +512,7 @@ fn stop_process(target: &Process) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::saved::tests::executable;
@@ -495,6 +522,112 @@ mod tests {
     #[cfg(unix)]
     fn quote(word: &str) -> String {
         format!("'{}'", word.replace('\'', "'\\''"))
+    }
+
+    /// Screens as Claude Code 2.1.355 draws them, each ending where it leaves the cursor: the
+    /// prompt of a session stopped at its limit, and the menus, which mark their choice with `❯`
+    /// too.
+    pub(crate) const PROMPT: &str = "❯ diga oi\r\n  ⎿  You've hit your 5-hour limit · resets 11:40am\r\n\r\n\
+         ────────────────\r\n❯\u{a0}\r\n────────────────\r\n  ⏵⏵ auto mode on\x1b[5;3H";
+    pub(crate) const PERMISSION: &str = "────────────────\r\n Bash command\r\n\r\n Do you want to proceed?\r\n \
+         ❯ 1. Yes\r\n   4. No\r\n\r\n tab to amend · esc to cancel\r\n──────── nota ─\x1b[5;2H";
+    /// The limit's own menu leaves the cursor in the column the prompt has it.
+    const LIMIT: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\r\n  What do you want to do?\r\n\r\n  ❯ 1. Stop and wait for limit \
+         to reset\r\n    2. Don’t continue automatically\r\n\r\n  enter to confirm · esc to cancel\x1b[4;3H";
+
+    /// A `claude` whose `attach` draws `screen` and keeps in `typed` every byte it is given, as
+    /// it comes.
+    #[cfg(unix)]
+    pub(crate) fn showing(program: &Path, screen: &str, typed: &Path) {
+        let drawn = program.with_extension("screen");
+        std::fs::write(&drawn, screen).unwrap();
+        let script = format!(
+            "#!/bin/sh\nstty raw -echo\n: > {typed}\ncat {drawn}\nexec cat >> {typed}\n",
+            typed = quote(typed.to_str().unwrap()),
+            drawn = quote(drawn.to_str().unwrap()),
+        );
+        executable(program, &script);
+    }
+
+    /// What `typed` holds once it is `wanted`, or after 5 s.
+    #[cfg(unix)]
+    pub(crate) fn typed_into(typed: &Path, wanted: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(typed).unwrap_or_default();
+            if text == wanted || Instant::now() >= deadline {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn only_claude_codes_empty_prompt_is_typed_into() {
+        let shows = |screen: &str| {
+            let mut parser = vt100::Parser::new(30, 100, 0);
+            parser.process(screen.as_bytes());
+            at_prompt(parser.screen())
+        };
+        assert!(shows(PROMPT));
+        // A long name takes the whole of the rule above, but for its end.
+        assert!(shows("abcdefghij… ─\r\n❯\u{a0}\r\n────\x1b[2;3H"));
+        let question = "────\r\n  Qual banco?\r\n  ❯ 1. Postgres\r\n    2. SQLite\x1b[3;3H";
+        let trust = " Yes, or no?\r\n\r\n ❯ No, exit\r\n   Yes, I trust this folder\x1b[3;2H";
+        // Something written and not sent: Enter would send it along.
+        let draft = "────\r\n❯\u{a0}rascunho\r\n────\x1b[2;11H";
+        let shell = "────\r\n!\u{a0}\r\n────\x1b[2;3H";
+        // A message sent before, where a menu left the cursor: no input box around it.
+        let history = "\r\n❯ diga oi\r\n\r\n\x1b[2;3H";
+        for screen in [
+            PERMISSION, LIMIT, question, trust, draft, shell, history, "",
+        ] {
+            assert!(!shows(screen), "{screen:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_showing_a_menu_is_typed_nothing() {
+        let dir = scratch("menu-command");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        let typed = dir.join("typed");
+        let continued = Session::Continue {
+            id: "job-123".into(),
+            dir: dir.join("account"),
+        };
+        // A digit of the name would pick an option of the menu.
+        let renamed = Session::Rename {
+            provider: Provider::Claude,
+            id: "job-123".into(),
+            dir: dir.join("account"),
+            name: "fatura 1".into(),
+        };
+        for screen in [PERMISSION, LIMIT] {
+            showing(&program, screen, &typed);
+            for session in [&continued, &renamed] {
+                assert_eq!(
+                    session.run_with(program.to_str().unwrap(), "agy"),
+                    Err(
+                        "não digitei nada em job-123: a tela dela não mostra o prompt vazio".into()
+                    ),
+                    "{session:?}"
+                );
+                assert_eq!(std::fs::read_to_string(&typed).unwrap(), "", "{session:?}");
+            }
+        }
+        // At the prompt, the name is typed.
+        showing(&program, PROMPT, &typed);
+        assert_eq!(
+            renamed.run_with(program.to_str().unwrap(), "agy"),
+            Ok("agora se chama «fatura 1»".into())
+        );
+        assert_eq!(
+            typed_into(&typed, "/rename fatura 1\r"),
+            "/rename fatura 1\r"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -569,12 +702,17 @@ mod tests {
         let dir = scratch("continue-command");
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude");
-        let output = dir.join("called");
-        // A `claude attach` that draws its prompt and keeps the line it is given.
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$@\" > {out}\nprintf '❯ '\n\
-             read line\nprintf '%s\\n' \"$line\" >> {out}\nprintf 'working\\n'\nsleep 1\n",
-            out = quote(output.to_str().unwrap())
+        let typed = dir.join("typed");
+        showing(&program, PROMPT, &typed);
+        let called = dir.join("called");
+        // Before drawing it, what it was asked and in which account.
+        let script = std::fs::read_to_string(&program).unwrap().replacen(
+            "\n",
+            &format!(
+                "\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$@\" > {}\n",
+                quote(called.to_str().unwrap())
+            ),
+            1,
         );
         executable(&program, &script);
         let continued = Session::Continue {
@@ -585,19 +723,12 @@ mod tests {
             continued.run_with(program.to_str().unwrap(), "agy"),
             Ok("job-123 retomada com “continue”".into())
         );
-        let account = dir.join("account");
-        let expected = format!("{}\nattach\njob-123\ncontinue\n", account.display());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut called = String::new();
-        while Instant::now() < deadline {
-            called = std::fs::read_to_string(&output).unwrap_or_default();
-            if called == expected {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert_eq!(typed_into(&typed, "continue\r"), "continue\r");
         // The session itself, attached: no `claude stop`, no `--resume` of another one.
-        assert_eq!(called, expected);
+        assert_eq!(
+            std::fs::read_to_string(&called).unwrap(),
+            format!("{}\nattach\njob-123\n", dir.join("account").display())
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
