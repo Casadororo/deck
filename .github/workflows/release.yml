@@ -12,12 +12,15 @@ on:
       - "site/**"
       - ".github/workflows/pages.yml"
 
+# Read only, but for the jobs that push the tag and create the release: the build writes nothing.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   tag:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # One at a time, so that merges in a row never pick the same version. A tag waiting behind
     # another gives way to a newer one, whose version brings the older merge too. The deck of one
     # builds while the next one tags.
@@ -28,7 +31,7 @@ jobs:
       # The version published, or nothing when the merge already had one.
       version: ${{ steps.tag.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Every tag, to find the highest.
           fetch-depth: 0
@@ -58,9 +61,10 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: v${{ needs.tag.outputs.version }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -70,7 +74,7 @@ jobs:
         run: |
           cp target/release/deck deck-x86_64-linux
           sha256sum deck-x86_64-linux >deck-x86_64-linux.sha256
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deck-x86_64-linux
           path: deck-x86_64-linux*
@@ -81,8 +85,10 @@ jobs:
   publish:
     needs: [tag, deck]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release
           merge-multiple: true

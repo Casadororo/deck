@@ -4566,10 +4566,16 @@ fn open_all(links: &[String]) -> String {
 
 /// Opens a link in the browser, without waiting for it.
 fn launch(url: &str) -> Result<(), String> {
+    // Not every link comes from pull_requests(), a push's comes from gh, and each opener takes a
+    // file or a program as well as a link.
+    if !links::web(url) {
+        return Err("link inválido para abrir no navegador".into());
+    }
+    // No shell: cmd would read a link's `&` or `|` as its own.
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
         c
     };
     #[cfg(target_os = "macos")]
@@ -4712,6 +4718,12 @@ mod tests {
     use super::*;
     use crate::saved::tests::scratch;
     use crate::scan::Activity;
+
+    #[test]
+    fn the_browser_gets_web_links_alone() {
+        // A file that isn't there, so nothing opens if the check is gone.
+        assert!(launch("no-such-file").is_err());
+    }
 
     /// deck as it opens with its files in `dir`.
     fn open(dir: &Path) -> App {
