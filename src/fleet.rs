@@ -643,7 +643,7 @@ fn kept(file: &Path, account: &Account, now: u64) -> Vec<Usage> {
 /// `usage` at the end of deck's `usage` file. Where it cannot be written, the chart lasts only
 /// while deck runs.
 fn keep(file: &Path, account: &Account, usage: &Usage) {
-    let _ = file.parent().map(std::fs::create_dir_all);
+    let _ = file.parent().map(crate::saved::create_dir);
     if let Ok(mut out) = OpenOptions::new().create(true).append(true).open(file) {
         let _ = out.write_all(line(account, usage).as_bytes());
     }
