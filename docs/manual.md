@@ -231,6 +231,11 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
   digita nem uma letra, e o rodapé diz `não digitei nada em <sessão>`. Vale para o **Renomear** e
   para o **Retomar**: responda lá e tente de novo. Num menu, um número sozinho já escolhe a opção.
 
+  E só diz que renomeou ou retomou depois de ver na tela da sessão que o Claude Code recebeu a
+  linha. Se não vê em 5 s (a máquina travada, por exemplo), o rodapé diz `digitei em <sessão>, mas
+  não consegui confirmar: confira a sessão`. O deck não digita de novo
+  sozinho, porque a linha ainda pode chegar, e um segundo `continue` iria para a conversa.
+
   ![A aba agents com Ctrl+R na sessão Redesign Agendamento: o nome virou um campo sublinhado na própria linha, Redesign da agenda, com o cursor depois de da, e o rodapé diz Renomeando «Redesign Agendamento» · Enter renomeia · Esc cancela](rename.png)
 
 - **Avisos no canto.** O que pede você aparece num canto, em qualquer aba, e o terminal toca o

@@ -5104,7 +5104,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn renaming_the_session_open_beside_the_list_types_only_into_its_prompt() {
-        use crate::agents::tests::{PERMISSION, PROMPT, showing, typed_into};
+        use crate::agents::tests::{PERMISSION, PROMPT, showing, taking, typed_into};
         let dir = scratch("rename-pane");
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = open(&dir);
@@ -5117,15 +5117,27 @@ mod tests {
         let program = dir.join("claude");
         let typed = dir.join("typed");
         let refused = "não digitei nada em relatório: a tela dela não mostra o prompt vazio";
-        for (screen, said, wanted) in [
-            (PERMISSION, refused, ""),
+        let unconfirmed = "digitei em relatório, mas não consegui confirmar: confira a sessão";
+        let line = "/rename relatório 2";
+        for (screen, then, said, wanted) in [
+            (PERMISSION, None, refused, ""),
             (
                 PROMPT,
+                Some("\x1b[4;1H──── relatório 2 ─\x1b[5;3H"),
                 "«relatório» agora se chama «relatório 2»",
                 "/rename relatório 2\r",
             ),
+            // The pane stays open, but deck does not say it worked without having seen it.
+            (PROMPT, Some(""), unconfirmed, "/rename relatório 2\r"),
         ] {
-            showing(&program, screen, &typed);
+            match then {
+                Some(then) => taking(&program, screen, &typed, line, then),
+                None => showing(&program, screen, &typed),
+            }
+            app.picked = Some(ui::fleet::Pick::Session(
+                app.accounts[0].dir.clone(),
+                "b2".into(),
+            ));
             let command = portable_pty::CommandBuilder::new(&program);
             let mut embed = embed::Embed::spawn(command, "b2", "relatório", (30, 100)).unwrap();
             embed.focused = false;

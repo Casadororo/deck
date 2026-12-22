@@ -235,7 +235,6 @@ impl Session {
             Self::Continue { id, dir } => {
                 let mut attach = attached(claude, id, dir)?;
                 type_line(&mut attach, "continue")?;
-                settle(&mut attach, Duration::from_secs(3), false);
                 Ok(format!("{id} retomada com “continue”"))
             }
             Self::AgyContinue { session, dir, cwd } => {
@@ -311,10 +310,7 @@ fn resume(
 /// `/rename <name>` typed into a `claude attach` of the session, in its account, as a person
 /// would: once Claude Code drew its prompt, and the attach leaves once it took the name.
 fn rename(claude: &str, id: &str, dir: &Path, name: &str) -> Result<(), String> {
-    let mut attach = attached(claude, id, dir)?;
-    type_rename(&mut attach, name)?;
-    settle(&mut attach, Duration::from_secs(3), false);
-    Ok(())
+    type_rename(&mut attached(claude, id, dir)?, name)
 }
 
 /// A `claude attach` of the session, in its account, once Claude Code drew its prompt.
@@ -331,7 +327,7 @@ fn attached(claude: &str, id: &str, dir: &Path) -> Result<crate::embed::Embed, S
     }
     let mut attach = crate::embed::Embed::spawn(command, id, id, (30, 100))
         .map_err(|e| format!("claude attach: {e}"))?;
-    settle(&mut attach, Duration::from_secs(8), true);
+    settle(&mut attach, Duration::from_secs(8));
     if let Some(why) = attach.ended.take() {
         return Err(format!("claude attach {id}: {why}"));
     }
@@ -344,7 +340,9 @@ pub fn type_rename(attach: &mut crate::embed::Embed, name: &str) -> Result<(), S
 }
 
 /// A line typed into Claude Code's empty prompt, and Enter. With anything else on the screen,
-/// not one letter: everything deck types into a session goes through here.
+/// not one letter: everything deck types into a session goes through here. It only worked once
+/// the screen shows that Claude Code took the line; without that in `TAKEN`, the error says so,
+/// and nothing is typed again: the line may still arrive.
 fn type_line(attach: &mut crate::embed::Embed, line: &str) -> Result<(), String> {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     // What the program already wrote, so the screen read is its latest.
@@ -355,11 +353,52 @@ fn type_line(attach: &mut crate::embed::Embed, line: &str) -> Result<(), String>
             attach.name
         ));
     }
+    let before = taken(attach.screen(), line);
     for c in line.chars() {
         attach.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
     attach.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    Ok(())
+    let start = Instant::now();
+    while start.elapsed() < TAKEN && attach.ended.is_none() {
+        attach.pump();
+        if taken(attach.screen(), line) > before {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!(
+        "digitei em {}, mas não consegui confirmar: confira a sessão",
+        attach.name
+    ))
+}
+
+/// How long Claude Code has to show that it took a line: it takes tens of milliseconds, and
+/// more only on a machine that is stuck.
+const TAKEN: Duration = Duration::from_secs(5);
+
+/// How many times the screen shows that Claude Code took `line`, as 2.1.355 draws it. A line sent
+/// goes to the conversation after `❯` and a space (in the input box the space is a no-break one,
+/// so what is still there does not count). A `/rename` to a session at work does not go there:
+/// what shows, at work or not, is the name at the end of the rule above the input box, cut with
+/// `…` when it does not fit.
+fn taken(screen: &vt100::Screen, line: &str) -> usize {
+    let name = line.strip_prefix("/rename ");
+    screen
+        .rows(0, screen.size().1)
+        .filter(|row| {
+            let row = row.trim_end();
+            let Some(name) = name else {
+                return row.strip_prefix("❯ ") == Some(line);
+            };
+            row.strip_suffix(" ─").is_some_and(|rule| {
+                let shown = rule.trim_start_matches(['─', ' ']);
+                shown == name
+                    || shown
+                        .strip_suffix('…')
+                        .is_some_and(|start| name.starts_with(start))
+            })
+        })
+        .count()
 }
 
 /// Whether the terminal waits at Claude Code's empty prompt: the cursor two columns into a line
@@ -379,15 +418,15 @@ fn at_prompt(screen: &vt100::Screen) -> bool {
         && line(row + 1).starts_with('─')
 }
 
-/// Until the terminal has been quiet a moment after it drew something (with `prompt`, Claude
-/// Code's prompt, `❯`), or `most` passed, or it closed.
-fn settle(attach: &mut crate::embed::Embed, most: Duration, prompt: bool) {
+/// Until the terminal has been quiet a moment after it drew Claude Code's prompt, `❯`, or `most`
+/// passed, or it closed.
+fn settle(attach: &mut crate::embed::Embed, most: Duration) {
     let start = Instant::now();
     let mut drawn = false;
     let mut quiet = Instant::now();
     while start.elapsed() < most && attach.ended.is_none() {
         if attach.pump() {
-            drawn = !prompt || attach.screen().contents().contains('❯');
+            drawn = attach.screen().contents().contains('❯');
             quiet = Instant::now();
         } else if drawn && quiet.elapsed() >= Duration::from_millis(600) {
             break;
@@ -549,6 +588,25 @@ pub(crate) mod tests {
         executable(program, &script);
     }
 
+    /// A `claude` as `showing`'s that reads the `line` it is typed, and its Enter, and only then
+    /// draws `then`, as Claude Code does once it takes it.
+    #[cfg(unix)]
+    pub(crate) fn taking(program: &Path, screen: &str, typed: &Path, line: &str, then: &str) {
+        showing(program, screen, typed);
+        let drawn = program.with_extension("then");
+        std::fs::write(&drawn, then).unwrap();
+        let script = std::fs::read_to_string(program).unwrap().replace(
+            "exec cat",
+            &format!(
+                "head -c {} >> {}\ncat {}\nexec cat",
+                line.len() + 1,
+                quote(typed.to_str().unwrap()),
+                quote(drawn.to_str().unwrap()),
+            ),
+        );
+        executable(program, &script);
+    }
+
     /// What `typed` holds once it is `wanted`, or after 5 s.
     #[cfg(unix)]
     pub(crate) fn typed_into(typed: &Path, wanted: &str) -> String {
@@ -617,8 +675,14 @@ pub(crate) mod tests {
                 assert_eq!(std::fs::read_to_string(&typed).unwrap(), "", "{session:?}");
             }
         }
-        // At the prompt, the name is typed.
-        showing(&program, PROMPT, &typed);
+        // At the prompt, the name is typed, and shows at the end of the rule above it.
+        taking(
+            &program,
+            PROMPT,
+            &typed,
+            "/rename fatura 1",
+            "\x1b[4;1H──────── fatura 1 ─\x1b[5;3H",
+        );
         assert_eq!(
             renamed.run_with(program.to_str().unwrap(), "agy"),
             Ok("agora se chama «fatura 1»".into())
@@ -627,6 +691,83 @@ pub(crate) mod tests {
             typed_into(&typed, "/rename fatura 1\r"),
             "/rename fatura 1\r"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn claude_code_took_a_line_once_the_screen_shows_it_sent_or_the_new_name() {
+        let shows = |screen: &str, line: &str| {
+            let mut parser = vt100::Parser::new(30, 100, 0);
+            parser.process(screen.as_bytes());
+            taken(parser.screen(), line)
+        };
+        assert_eq!(shows("❯ continue   \r\n", "continue"), 1);
+        // Still in the input box, where a long line stays when its Enter became a new line.
+        assert_eq!(shows("────\r\n❯\u{a0}continue\r\n────", "continue"), 0);
+        assert_eq!(shows("❯ continue o relatório", "continue"), 0);
+        // The name in the rule, whole or cut by a narrow terminal, as at work.
+        let rename = "/rename nome que não cabe";
+        assert_eq!(shows("──── nome que não cabe ─", rename), 1);
+        assert_eq!(shows(" nome que não ca… ─", rename), 1);
+        for other in [
+            "──── outro nome ─",
+            " nome que nã0… ─",
+            "────────",
+            "❯ /rename nome que não cabe",
+        ] {
+            assert_eq!(shows(other, rename), 0, "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_claude_code_did_not_show_taking_is_not_said_to_have_worked() {
+        let dir = scratch("stuck-command");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        // Stuck after its prompt: it redraws on its own, and reads only too late. The "continue"
+        // on the screen is from before.
+        let drawn = dir.join("screen");
+        std::fs::write(
+            &drawn,
+            "❯ continue\r\n\r\n──── nota ─\r\n❯\u{a0}\r\n────────\x1b[4;3H",
+        )
+        .unwrap();
+        executable(
+            &program,
+            &format!(
+                "#!/bin/sh\nstty raw -echo\ncat {}\nsleep 1\nprintf '\\033[6;1H12:00\\033[4;3H'\nsleep 30\n",
+                quote(drawn.to_str().unwrap())
+            ),
+        );
+        let sessions = [
+            Session::Continue {
+                id: "job-123".into(),
+                dir: dir.join("account"),
+            },
+            Session::Rename {
+                provider: Provider::Claude,
+                id: "job-123".into(),
+                dir: dir.join("account"),
+                name: "fatura 1".into(),
+            },
+        ];
+        // At once: each waits for as long as deck does.
+        std::thread::scope(|scope| {
+            for session in &sessions {
+                let claude = program.to_str().unwrap();
+                scope.spawn(move || {
+                    assert_eq!(
+                        session.run_with(claude, "agy"),
+                        Err(
+                            "digitei em job-123, mas não consegui confirmar: confira a sessão"
+                                .into()
+                        ),
+                        "{session:?}"
+                    );
+                });
+            }
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -703,7 +844,14 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude");
         let typed = dir.join("typed");
-        showing(&program, PROMPT, &typed);
+        // The line sent goes to the conversation.
+        taking(
+            &program,
+            PROMPT,
+            &typed,
+            "continue",
+            "\x1b[3;1H❯ continue\x1b[5;3H",
+        );
         let called = dir.join("called");
         // Before drawing it, what it was asked and in which account.
         let script = std::fs::read_to_string(&program).unwrap().replacen(

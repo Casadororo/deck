@@ -5519,6 +5519,39 @@ pub(crate) mod tests {
             focused: false,
         });
         picture("split-refused-150x34", &asking, (150, 34), dir.as_deref());
+        // Ctrl+R on a session that shows nothing of what was typed: deck does not say it worked.
+        asking.message =
+            Some("digitei em boleto vencido, mas não consegui confirmar: confira a sessão");
+        let mut terminal = Terminal::new(TestBackend::new(150, 34)).unwrap();
+        let mut room = Rect::default();
+        terminal
+            .draw(|frame| room = draw_interactive(frame, &asking).room)
+            .unwrap();
+        // The session's prompt at the foot of the pane, still under its old name.
+        let (rows, cols) = (room.height, usize::from(room.width));
+        let (above, below) = ("─".repeat(cols - 17), "─".repeat(cols));
+        let mut parser = vt100::Parser::new(rows, room.width, 0);
+        parser.process(
+            format!(
+                "❯ confere os boletos vencidos\r\n\r\n● São 12 boletos, R$ 8.430,00 no total.\
+                 \x1b[{};1H{above} boleto vencido ─\r\n❯\u{a0}\r\n{below}\x1b[{};3H",
+                rows - 2,
+                rows - 1,
+            )
+            .as_bytes(),
+        );
+        asking.agent = Some(AgentPane {
+            provider: crate::agy::Provider::Claude,
+            screen: parser.screen(),
+            name: "boleto vencido",
+            focused: false,
+        });
+        picture(
+            "split-unconfirmed-150x34",
+            &asking,
+            (150, 34),
+            dir.as_deref(),
+        );
         // Narrower, the words of the states give the tabs room on the top line.
         let mut narrow = fleet_view(&fleet_snap, &accounts, Some(&boleto));
         (narrow.palette, narrow.claude, narrow.keys) = (tokyo, true, own());
