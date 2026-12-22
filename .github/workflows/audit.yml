@@ -1,0 +1,34 @@
+name: Audit
+
+# RustSec advisories for Cargo.lock. Not a required check, and only run by a PR that touches the
+# dependencies: a new advisory must not block unrelated work. The weekly run catches those.
+on:
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock]
+  push:
+    branches: [main]
+    paths: [Cargo.toml, Cargo.lock]
+  schedule:
+    - cron: "17 9 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 0.23.0
+      SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # The release's own binary, checked against its hash: seconds instead of compiling it.
+      - run: |
+          curl -sSfL -o "$RUNNER_TEMP/audit.tgz" "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$VERSION/cargo-audit-x86_64-unknown-linux-musl-v$VERSION.tgz"
+          echo "$SHA256  $RUNNER_TEMP/audit.tgz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" --strip-components=1
+      # Vulnerabilities always fail. "unsound" is only a warning unless denied (RUSTSEC-2026-0486
+      # is one). The other warnings (yanked, unmaintained) are printed and do not fail.
+      - run: '"$RUNNER_TEMP/cargo-audit" audit --deny unsound'
