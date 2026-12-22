@@ -536,9 +536,9 @@ a release das páginas públicas dela com o `curl` da máquina, sem login:
 - **Em outro sistema, sem o `curl` ou sem rede até o GitHub**, a versão mais nova é a tag `vX.Y.Z` mais
   alta do repositório, sem contar as pré-versões (`v1.0.0-rc.1`), e o `git ls-remote` lê as tags
   sem baixar nada. O `deck update` a compila com o git e o cargo desta máquina, pelo mesmo acesso
-  do `cargo install` de [Instalar](#instalar), em uns 30 s. No lugar do SHA-256 da release, quem
-  confere é o git, que traz o commit da tag, e o cargo, que com `--locked` confere cada dependência
-  com o SHA-256 do `Cargo.lock`.
+  do `cargo install` de [Instalar](#instalar), em uns 30 s, numa pasta ao lado do deck. No lugar
+  do SHA-256 da release, quem confere é o git, que traz o commit da tag, e o cargo, que com
+  `--locked` confere cada dependência com o SHA-256 do `Cargo.lock`.
 - **Quando o deck da release não roda aqui**, como numa glibc anterior à 2.34 (Ubuntu 20.04), o
   `deck update` diz o porquê, com a linha do erro, e compila a mesma versão com o cargo.
 
@@ -547,6 +547,12 @@ Nos dois caminhos, o deck novo só entra no lugar do que está rodando depois de
 estava, e os decks já abertos seguem na versão antiga até fechar. `$DECK_REPO` troca o repositório
 e faz o `deck update` compilar dele: o https, um fork ou uma cópia local (`file:///...`); o padrão
 é `https://github.com/Casadororo/deck.git`.
+
+O download e a compilação usam pastas ao lado do deck (`.deck-update-<número>.download` e
+`.deck-update-<número>.build`). Elas são criadas na hora, só para o seu usuário, e apagadas no fim.
+Um `Ctrl+C` ou uma queda no meio pode deixar uma delas para trás. Ela não impede a próxima
+atualização, e você pode apagá-la. Se o deck não conseguir apagar uma sobra com o nome que vai usar,
+ele avisa e não muda nada.
 
 O deck aberto também se atualiza sozinho, como o Claude Code. De hora em hora, contada entre todos
 os decks abertos, ele roda em segundo plano o `deck update --quiet`: o mesmo `deck update`, sem
