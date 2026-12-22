@@ -64,7 +64,7 @@ pub fn turn_on(deck: &Path, dir: &Path) -> Result<(), String> {
         .filter_map(|key| Some((*key, std::env::var(key).ok()?)))
         .collect();
     let file = dir.join(SERVICE);
-    std::fs::create_dir_all(dir)
+    crate::saved::create_dir(dir)
         .and_then(|()| std::fs::write(&file, unit(&ttyd, deck, &kept)))
         .map_err(|error| format!("o serviço do ttyd não foi gravado: {error}"))?;
     // systemd links the file where it keeps the user's services, wherever that is; a reload
