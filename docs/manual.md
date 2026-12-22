@@ -385,11 +385,26 @@ Linux. O pacote do Ubuntu liga, ao instalar, um serviço próprio na porta 7681,
 login. A aba não usa esse serviço; se ele não tem outro uso, desligue-o com
 `sudo systemctl disable --now ttyd`.
 
-Para publicar, o Tailscale pede duas coisas:
+**Quando o Tailscale recusa.** Publicar um socket pede mais do Tailscale do que publicar uma porta,
+e ele pode recusar mesmo ao operador dele. O ttyd fica ligado, e a aba mostra o comando, que você
+roda uma vez, noutro terminal:
 
-- o seu usuário como operador dele (`sudo tailscale set --operator=$USER`) e com direito de rodar
-  `sudo tailscale`, porque o que se publica é um socket;
-- os certificados HTTPS ligados na tailnet (no painel do Tailscale, em DNS).
+```sh
+sudo tailscale serve --bg --tls-terminated-tcp=8443 unix:$XDG_RUNTIME_DIR/deck-ttyd/ttyd.sock
+```
+
+Depois, saia da aba e volte: ela mostra o endereço. A publicação continua depois de reiniciar o
+computador. Desligar a aba a tira, então ligar de novo pede o comando outra vez. O deck nunca roda
+`sudo`.
+
+![A aba ttyd ligada sem publicação: O ttyd está ligado, mas o Tailscale não publica a página, e embaixo o comando sudo tailscale serve, com o caminho do socket; no rodapé, ⏎ desligar o ttyd](ttyd-publish.png)
+
+**Os seus outros sites no `tailscale serve`.** O Tailscale confere a configuração inteira a cada
+mudança. Com a página do deck publicada, mudar qualquer outro site com `tailscale serve` ou
+`tailscale funnel` pode pedir `sudo` também. Desligar a aba não pede quando os outros sites são de
+porta comum; se o Tailscale recusar, o deck mostra o comando para tirar a página.
+
+Os certificados HTTPS precisam estar ligados na tailnet (no painel do Tailscale, em DNS).
 
 ## Suas abas: um comando do terminal numa aba
 

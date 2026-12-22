@@ -18,6 +18,9 @@ const SOCKET: &str = "ttyd.sock";
 const OLD: &str = "http://127.0.0.1:7681";
 /// The port Tailscale publishes ttyd on: its own, as the first one may serve something else.
 const PUBLISHED: u16 = 8443;
+/// How the socket's page is published: TCP with TLS ended by Tailscale, not `--https`, which
+/// sends a socket `Host: localhost`, and ttyd's --check-origin would refuse its own page.
+const PAGE: &str = "--tls-terminated-tcp=8443";
 /// Set in the deck that ttyd opens, whose ttyd tab hides: it would turn off its own page.
 const INSIDE: &str = "DECK_TTYD";
 /// What the deck ttyd opens takes from the one that turned it on: the service starts with
@@ -41,6 +44,9 @@ pub struct State {
     pub old: bool,
     /// The page on the user's Tailscale, once it publishes ttyd.
     pub address: Option<String>,
+    /// The command that publishes it, while the service runs and Tailscale does not: deck
+    /// never runs sudo, and Tailscale may ask for it to publish a socket.
+    pub publish: Option<String>,
 }
 
 /// Whether this deck is the one ttyd opened, in a browser.
@@ -52,14 +58,20 @@ pub fn inside() -> bool {
 pub fn read() -> State {
     let on = run("systemctl", &["--user", "is-active", "--quiet", SERVICE]).is_ok();
     let socket = socket();
+    let old = on && !socket.exists();
+    // An older deck's page leads nowhere once its service is gone.
+    let address = run("tailscale", &["serve", "status", "--json"])
+        .ok()
+        .and_then(|json| published(&json, &socket))
+        .filter(|(flag, _)| old || flag == PAGE)
+        .map(|(_, address)| address);
+    let missing = on && !old && address.is_none() && find("tailscale").is_some();
     State {
         installed: find("ttyd").is_some(),
         on,
-        old: on && !socket.exists(),
-        address: run("tailscale", &["serve", "status", "--json"])
-            .ok()
-            .and_then(|json| published(&json, &socket))
-            .map(|(_, address)| address),
+        old,
+        address,
+        publish: missing.then(|| publish_command(&socket)),
     }
 }
 
@@ -94,17 +106,9 @@ pub fn turn_on(deck: &Path, dir: &Path) -> Result<(), String> {
         ));
     }
     if find("tailscale").is_some() {
-        let socket = socket();
-        let to = format!("unix:{}", socket.display());
-        // TCP with TLS ended by Tailscale, not `--https`: that one sends a socket
-        // `Host: localhost`, and ttyd's --check-origin would refuse its own page. An older
-        // deck's page goes first, as Tailscale does not turn a web port into a TCP one.
-        unpublish(&socket, |args| run("tailscale", args))
-            .and_then(|()| {
-                let port = format!("--tls-terminated-tcp={PUBLISHED}");
-                run("tailscale", &["serve", "--bg", &port, &to])
-            })
-            .map_err(|error| format!("o ttyd ligou, mas o Tailscale não o publicou: {error}"))?;
+        publish(&socket(), |args| run("tailscale", args)).map_err(|error| {
+            format!("ttyd ligado; para publicar a página, veja o comando na aba ({error})")
+        })?;
     }
     Ok(())
 }
@@ -115,12 +119,30 @@ pub fn turn_off() -> Result<(), String> {
     if find("tailscale").is_none() {
         return Ok(());
     }
-    unpublish(&socket(), |args| run("tailscale", args)).map_err(|error| {
-        format!(
-            "o ttyd desligou, mas a página pode seguir publicada: confira com \
-             tailscale serve status ({error})"
-        )
-    })
+    unpublish(&socket(), |args| run("tailscale", args))
+        .map_err(|next| format!("o ttyd desligou, mas a página pode seguir publicada: {next}"))
+}
+
+/// The socket's page on Tailscale, unless it is there: taking it off to put it back would leave
+/// none when Tailscale refuses. An older deck's goes either way, as its port is gone, and
+/// Tailscale does not turn a web port into a TCP one.
+fn publish(
+    socket: &Path,
+    tailscale: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    let status = tailscale(&["serve", "status", "--json"])?;
+    match published(&status, socket) {
+        Some((flag, _)) if flag == PAGE => return Ok(()),
+        Some((flag, _)) => off(&flag, &tailscale)?,
+        None => {}
+    }
+    let to = format!("unix:{}", socket.display());
+    tailscale(&["serve", "--bg", PAGE, &to]).map(drop)
+}
+
+/// What the user runs when Tailscale refuses deck the socket's page.
+fn publish_command(socket: &Path) -> String {
+    format!("sudo tailscale serve --bg {PAGE} unix:{}", socket.display())
 }
 
 /// Our page off Tailscale, if it is there, with `tailscale` running each command.
@@ -128,11 +150,19 @@ fn unpublish(
     socket: &Path,
     tailscale: impl Fn(&[&str]) -> Result<String, String>,
 ) -> Result<(), String> {
-    let status = tailscale(&["serve", "status", "--json"])?;
-    if let Some((flag, _)) = published(&status, socket) {
-        tailscale(&["serve", &flag, "off"])?;
+    let status = tailscale(&["serve", "status", "--json"])
+        .map_err(|error| format!("confira com tailscale serve status ({error})"))?;
+    match published(&status, socket) {
+        Some((flag, _)) => off(&flag, &tailscale),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The page of `flag` off, or the command that takes it off: Tailscale may ask for root.
+fn off(flag: &str, tailscale: impl Fn(&[&str]) -> Result<String, String>) -> Result<(), String> {
+    tailscale(&["serve", flag, "off"])
+        .map(drop)
+        .map_err(|error| format!("rode sudo tailscale serve {flag} off ({error})"))
 }
 
 /// Where ttyd listens: the unit's `%t` is the user's runtime folder.
@@ -186,10 +216,7 @@ fn published(json: &str, socket: &Path) -> Option<(String, String)> {
     let port = &status["TCP"][PUBLISHED.to_string()];
     if port["TCPForward"] == format!("unix:{}", socket.display()) {
         let host = port["TerminateTLS"].as_str()?;
-        return Some((
-            format!("--tls-terminated-tcp={PUBLISHED}"),
-            format!("https://{host}:{PUBLISHED}"),
-        ));
+        return Some((PAGE.into(), format!("https://{host}:{PUBLISHED}")));
     }
     status["Web"].as_object()?.iter().find_map(|(host, web)| {
         let ours = host.ends_with(&format!(":{PUBLISHED}")) && web["Handlers"]["/"]["Proxy"] == OLD;
@@ -276,33 +303,79 @@ mod tests {
         assert_eq!(found(""), None);
     }
 
-    #[test]
-    fn taking_the_page_off_says_when_tailscale_does_not_answer() {
-        let socket = Path::new("/run/user/1000/deck-ttyd/ttyd.sock");
-        let ran = |status: Result<&str, &str>| {
-            let commands = std::cell::RefCell::new(Vec::new());
-            let done = unpublish(socket, |args| {
-                commands.borrow_mut().push(args.join(" "));
+    const PATH_OF_SOCKET: &str = "/run/user/1000/deck-ttyd/ttyd.sock";
+
+    /// `act` with a Tailscale that says `status` and refuses the command `refused`; and what it
+    /// was asked to run.
+    fn with_tailscale(
+        act: impl Fn(&Path, &dyn Fn(&[&str]) -> Result<String, String>) -> Result<(), String>,
+        status: Result<&str, &str>,
+        refused: &str,
+    ) -> (Result<(), String>, Vec<String>) {
+        let commands = std::cell::RefCell::new(Vec::new());
+        let done = act(Path::new(PATH_OF_SOCKET), &|args| {
+            let command = args.join(" ");
+            commands.borrow_mut().push(command.clone());
+            if command == "serve status --json" {
                 status.map(String::from).map_err(String::from)
-            });
-            (done, commands.into_inner())
-        };
-        let status = "serve status --json";
-        assert_eq!(
-            ran(Ok(SOCKETED)),
-            (
-                Ok(()),
-                vec![status.into(), "serve --tls-terminated-tcp=8443 off".into()]
+            } else if command == refused {
+                Err("must be root".into())
+            } else {
+                Ok(String::new())
+            }
+        });
+        (done, commands.into_inner())
+    }
+
+    const STATUS: &str = "serve status --json";
+    const ON: &str = "serve --bg --tls-terminated-tcp=8443 unix:/run/user/1000/deck-ttyd/ttyd.sock";
+    const OFF: &str = "serve --tls-terminated-tcp=8443 off";
+    const OLD_OFF: &str = "serve --https=8443 off";
+
+    #[test]
+    fn taking_the_page_off_says_what_to_run_when_tailscale_does_not_answer_or_refuses() {
+        let ran = |status, refused| {
+            with_tailscale(
+                |socket, tailscale| unpublish(socket, tailscale),
+                status,
+                refused,
             )
+        };
+        let ok = |commands: &[&str]| (Ok(()), commands.iter().map(|c| c.to_string()).collect());
+        assert_eq!(ran(Ok(SOCKETED), ""), ok(&[STATUS, OFF]));
+        assert_eq!(ran(Ok(PORTED), ""), ok(&[STATUS, OLD_OFF]));
+        assert_eq!(ran(Ok("{}"), ""), ok(&[STATUS]));
+        let said = ran(Err("no daemon"), "").0.unwrap_err();
+        assert!(
+            said.contains("tailscale serve status (no daemon)"),
+            "{said}"
         );
-        assert_eq!(
-            ran(Ok(PORTED)),
-            (Ok(()), vec![status.into(), "serve --https=8443 off".into()])
+        let said = ran(Ok(SOCKETED), OFF).0.unwrap_err();
+        assert!(
+            said.contains("sudo tailscale serve --tls-terminated-tcp=8443 off"),
+            "{said}"
         );
-        assert_eq!(ran(Ok("{}")), (Ok(()), vec![status.into()]));
+    }
+
+    #[test]
+    fn publishing_leaves_a_page_already_there_and_takes_an_older_decks_off_even_if_refused() {
+        let ran = |status, refused| {
+            with_tailscale(
+                |socket, tailscale| publish(socket, tailscale),
+                status,
+                refused,
+            )
+        };
+        let ok = |commands: &[&str]| (Ok(()), commands.iter().map(|c| c.to_string()).collect());
+        assert_eq!(ran(Ok(SOCKETED), ON), ok(&[STATUS]));
+        assert_eq!(ran(Ok("{}"), ""), ok(&[STATUS, ON]));
+        assert_eq!(ran(Ok(PORTED), ""), ok(&[STATUS, OLD_OFF, ON]));
+        let refused = ran(Ok(PORTED), ON);
+        assert_eq!(refused.0, Err("must be root".into()));
+        assert_eq!(refused.1, [STATUS, OLD_OFF, ON]);
         assert_eq!(
-            ran(Err("no daemon")),
-            (Err("no daemon".into()), vec![status.into()])
+            publish_command(Path::new(PATH_OF_SOCKET)),
+            format!("sudo tailscale {ON}")
         );
     }
 }

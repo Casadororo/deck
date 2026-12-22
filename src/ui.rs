@@ -817,9 +817,14 @@ fn ttyd_lines(state: crate::ttyd::State, width: usize, p: &Palette) -> Vec<Line<
              deixarem, e quem tem conta neste computador. ⏎ desliga o ttyd e tira a página do \
              Tailscale."
         }
+        (_, true, false) if state.publish.is_some() => {
+            "O ttyd está ligado, mas o Tailscale não publica a página. Publicar um socket pode \
+             pedir root: rode o comando abaixo uma vez, noutro terminal (para copiar, arraste com \
+             Shift), depois saia desta aba e volte. ⏎ desliga o ttyd."
+        }
         (_, true, false) => {
-            "Sem o Tailscale publicando a página, não há endereço para abrir: o ttyd escuta só \
-             num socket que só o seu usuário alcança. ⏎ desliga o ttyd."
+            "Sem o Tailscale, não há endereço para abrir: o ttyd escuta só num socket que só o \
+             seu usuário alcança. ⏎ desliga o ttyd."
         }
         (false, false, _) => {
             "O ttyd não está instalado. No Ubuntu, sudo apt install ttyd; ou baixe-o de \
@@ -832,11 +837,17 @@ fn ttyd_lines(state: crate::ttyd::State, width: usize, p: &Palette) -> Vec<Line<
              computador."
         }
     };
-    [
+    let mut lines = [
         vec![Line::from(""), Line::from(head), Line::from("")],
         paragraph(said, "  ", width, p.muted()),
     ]
-    .concat()
+    .concat();
+    // On a line of its own, to be copied whole where the screen is wide enough.
+    if let Some(command) = &state.publish {
+        lines.push(Line::from(""));
+        lines.extend(paragraph(command, "  ", width, Style::new().fg(p.accent)));
+    }
+    lines
 }
 
 /// vitals as it looks, with made-up readings: what `vitals` draws of its demo in 60 x 14, in the
@@ -4474,6 +4485,18 @@ pub(crate) mod tests {
             ..Default::default()
         });
         assert!(alone.contains("Sem o Tailscale"), "{alone}");
+        let command = "sudo tailscale serve --bg --tls-terminated-tcp=8443 \
+                       unix:/run/user/1000/deck-ttyd/ttyd.sock";
+        let refused = shows(crate::ttyd::State {
+            installed: true,
+            on: true,
+            publish: Some(command.into()),
+            ..Default::default()
+        });
+        assert!(
+            refused.contains(command) && !refused.contains("Sem o Tailscale"),
+            "{refused}"
+        );
         let old = shows(crate::ttyd::State {
             installed: true,
             on: true,
@@ -5596,7 +5619,16 @@ pub(crate) mod tests {
             old: true,
             ..on.clone()
         };
+        let publish = crate::ttyd::State {
+            publish: Some(
+                "sudo tailscale serve --bg --tls-terminated-tcp=8443 \
+                 unix:/run/user/1000/deck-ttyd/ttyd.sock"
+                    .into(),
+            ),
+            ..alone.clone()
+        };
         for (name, state) in [
+            ("ttyd-publish-118x30", &publish),
             ("ttyd-118x30", &off),
             ("ttyd-on-118x30", &on),
             ("ttyd-alone-118x30", &alone),
