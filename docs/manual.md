@@ -894,8 +894,8 @@ Fora dela, o próprio deck só grava:
 
 - o `annotations/<id>.pbtxt` de uma conversa do `agy`, quando você a renomeia, ou a traz de volta
   com o `X`, e nenhum servidor do `agy` responde;
-- o próprio executável, que o `deck update` e o deck aberto trocam (o novo é baixado ao lado dele,
-  ou compilado na pasta temporária do sistema);
+- o próprio executável, que o `deck update` e o deck aberto trocam (o novo é baixado ou compilado
+  numa pasta temporária ao lado dele);
 - o arquivo que você passa ao `--svg`.
 
 O deck não escreve em nenhum arquivo do Claude Code. Os programas que ele roda por você (`claude`,
