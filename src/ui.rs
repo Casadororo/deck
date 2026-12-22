@@ -807,22 +807,29 @@ fn ttyd_lines(state: crate::ttyd::State, width: usize, p: &Palette) -> Vec<Line<
         None => head.push(Span::styled("   ttyd · beta", p.muted())),
     }
     let said = match (state.installed, state.on, state.address.is_some()) {
+        _ if state.old => {
+            "Este serviço é de uma versão antiga do deck e escuta na porta 7681, sem senha. ⏎ \
+             desliga; ⏎ de novo liga o novo, sem a porta."
+        }
         (_, true, true) => {
             "Abra esse endereço no navegador do outro computador: cada página abre um deck só \
-             dela, e o Tailscale a mostra só aos seus aparelhos. ⏎ desliga o ttyd e tira a \
-             página do Tailscale."
+             dela. Não há senha: alcança a página quem as regras de acesso da sua tailnet \
+             deixarem, e quem tem conta neste computador. ⏎ desliga o ttyd e tira a página do \
+             Tailscale."
         }
         (_, true, false) => {
-            "O ttyd roda só neste computador, em http://127.0.0.1:7681: sem o Tailscale, outro \
-             computador não chega a ele. ⏎ desliga o ttyd."
+            "Sem o Tailscale publicando a página, não há endereço para abrir: o ttyd escuta só \
+             num socket que só o seu usuário alcança. ⏎ desliga o ttyd."
         }
         (false, false, _) => {
             "O ttyd não está instalado. No Ubuntu, sudo apt install ttyd; ou baixe-o de \
              github.com/tsl0922/ttyd/releases para uma pasta do PATH."
         }
         (true, false, _) => {
-            "⏎ liga o ttyd, e o deck abre no navegador de outro computador, pelo Tailscale, só nos \
-             seus aparelhos. Ele segue ligado quando o deck fecha, e volta com o computador."
+            "⏎ liga o ttyd, e o deck abre no navegador de outro computador, pelo Tailscale. Não há \
+             senha: alcança a página quem as regras de acesso da sua tailnet deixarem, e quem tem \
+             conta neste computador. Ele segue ligado quando o deck fecha, e volta com o \
+             computador."
         }
     };
     [
@@ -4453,18 +4460,27 @@ pub(crate) mod tests {
             installed: true,
             on: true,
             address: Some("https://pc.tail1.ts.net:8443".into()),
+            ..Default::default()
         });
         assert!(
             on.contains("● ligado https://pc.tail1.ts.net:8443")
+                && on.contains("regras de acesso")
                 && on.contains("⏎ desligar o ttyd"),
             "{on}"
         );
         let alone = shows(crate::ttyd::State {
             installed: true,
             on: true,
-            address: None,
+            ..Default::default()
         });
-        assert!(alone.contains("sem o Tailscale"), "{alone}");
+        assert!(alone.contains("Sem o Tailscale"), "{alone}");
+        let old = shows(crate::ttyd::State {
+            installed: true,
+            on: true,
+            old: true,
+            ..Default::default()
+        });
+        assert!(old.contains("versão antiga"), "{old}");
         let missing = shows(crate::ttyd::State::default());
         assert!(
             missing.contains("O ttyd não está instalado") && !missing.contains("⏎ ligar"),
@@ -5572,7 +5588,20 @@ pub(crate) mod tests {
             address: Some("https://ana-desktop.tail1a2b3c.ts.net:8443".into()),
             ..off.clone()
         };
-        for (name, state) in [("ttyd-118x30", &off), ("ttyd-on-118x30", &on)] {
+        let alone = crate::ttyd::State {
+            on: true,
+            ..off.clone()
+        };
+        let old = crate::ttyd::State {
+            old: true,
+            ..on.clone()
+        };
+        for (name, state) in [
+            ("ttyd-118x30", &off),
+            ("ttyd-on-118x30", &on),
+            ("ttyd-alone-118x30", &alone),
+            ("ttyd-old-118x30", &old),
+        ] {
             let mut shown = fleet_view(&fleet_snap, &accounts, Some(&boleto));
             (shown.palette, shown.claude, shown.tab, shown.tabs) = (tokyo, true, Tab::Ttyd, &tabs);
             shown.ttyd = Some(state);

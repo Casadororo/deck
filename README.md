@@ -63,8 +63,11 @@ Code limits. Without it installed, the tab offers to install it.
 ### ttyd (beta)
 
 deck in the browser of another computer, without SSH: `Enter` turns on a systemd user service that
-runs [ttyd](https://github.com/tsl0922/ttyd), and Tailscale publishes it to your own devices only.
-Off until you turn the tab on in `Ctrl+D` › Tabs; Linux only.
+runs [ttyd](https://github.com/tsl0922/ttyd) on a Unix socket, with no network port, and Tailscale
+publishes it on your tailnet. The page asks for no password and is your terminal: whoever your
+tailnet's access rules let in reaches it, which in a shared tailnet is not only you, and so does
+anyone with an account on this computer. Off until you turn the tab on in `Ctrl+D` › Tabs; Linux
+only.
 
 ### Your own tabs
 

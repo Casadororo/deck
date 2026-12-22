@@ -663,7 +663,7 @@ impl App {
             Err(error) => error,
             Ok(()) if state.on => match &state.address {
                 Some(address) => format!("ttyd ligado: abra {address} no outro computador"),
-                None => "ttyd ligado, só neste computador: falta o Tailscale".into(),
+                None => "ttyd ligado, sem endereço: falta o Tailscale publicar a página".into(),
             },
             Ok(()) => "ttyd desligado".into(),
         });
