@@ -943,14 +943,16 @@ gravam nada, nem o tema de `--theme`: uma foto da tela é uma olhada, não uma m
 ### Publicar uma versão
 
 Cada merge na `main` publica uma versão sozinha. O workflow Release
-(`.github/workflows/release.yml`) tem três jobs:
+(`.github/workflows/release.yml`) tem quatro jobs:
 
-1. **`tag`** roda o `.github/release.sh`, que cria a tag `vX.Y.Z`, a envia ao GitHub e passa a
+1. **`check`** compila o deck da merge e confere que o `--version` diz a versão do `Cargo.toml`,
+   antes de existir tag.
+2. **`tag`** roda o `.github/release.sh`, que cria a tag `vX.Y.Z`, a envia ao GitHub e passa a
    versão aos jobs seguintes. Um deck que compila (outro sistema, sem o `curl`) já a instala.
-2. **`deck`** compila o deck da tag num contêiner `ubuntu:22.04`, para rodar em todo Linux com
+3. **`deck`** compila o deck da tag num contêiner `ubuntu:22.04`, para rodar em todo Linux com
    glibc 2.34 ou mais nova, e sobe o `deck-x86_64-linux` e o `deck-x86_64-linux.sha256` como
    artefato. O `DECK_RELEASE` do build diz ao deck que ele é de release, e que se atualiza sozinho.
-3. **`publish`** cria a release do GitHub da tag com os arquivos do artefato, e a partir daí o
+4. **`publish`** cria a release do GitHub da tag com os arquivos do artefato, e a partir daí o
    `deck update` a baixa.
 
 A trava `release` cobre só o job `tag`: a tag da merge seguinte sai enquanto o deck da anterior
@@ -965,15 +967,19 @@ compila.
   dela, `chore: Release vX.Y.Z`: a merge com o `Cargo.toml` e o `Cargo.lock` na versão nova. Como a
   `main` só aceita PR, esse commit fica fora dela, preso à tag, e o `Cargo.toml` da `main` continua
   na última versão que um PR escreveu.
-- **Conferências.** Antes de enviar a tag, o CI compila o deck e confere que o `--version` diz a
-  versão nova, como o `deck update` confere antes da troca. As merges são publicadas uma por vez, e
-  rodar o workflow de novo numa merge que já está numa versão não publica nada.
+- **Conferências.** Antes da tag, o job `check` compila o deck da merge e confere o `--version`, e
+  o `release.sh` confere que o `Cargo.toml` diz a versão nova e que o `Cargo.lock` combina com ele.
+  Depois da tag, o job `deck` confere que o deck compilado diz a versão dela, como o `deck update`
+  confere antes da troca; se não disser, a release não sai, e a merge seguinte publica outra
+  versão. Nenhum job que grava no repositório compila, porque compilar roda o código das
+  dependências. As merges são publicadas uma por vez, e rodar o workflow de novo numa merge que já
+  está numa versão não publica nada.
 
 `.github/release.sh --dry-run` diz, sem publicar nada, o que a merge em que você está publicaria.
 Antes de escolher, o script busca as tags do `origin`, porque o `git pull` não traz as que ficam
 num commit próprio, fora da `main`. Se não conseguir buscar (sem rede, por exemplo), ele avisa e
-escolhe entre as tags que o clone já tem. `cargo test --test release` confere a escolha da versão
-em repositórios de teste.
+escolhe entre as tags que o clone já tem. `cargo test --test release` confere, em repositórios de
+teste, a escolha da versão e que publicar não compila nada.
 `cargo test --test update -- --ignored` roda tudo de verdade: merges num repositório local, o
 `release.sh` publicando as versões e o `deck update` instalando a mais nova numa cópia do deck numa
 pasta temporária, sem tocar no deck instalado.

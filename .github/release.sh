@@ -73,10 +73,13 @@ if [ "$next" != "$manifest" ]; then
     exit 1
   fi
 fi
-# What `deck update` checks before putting a new deck in place: it says the tag's version.
-says=$(cargo run --locked --quiet -- --version)
-if [ "$says" != "deck $next" ]; then
-  echo "::error::deck --version says \"$says\", not \"deck $next\""
+# A deck says the version in its Cargo.toml, and builds only with a Cargo.lock that goes with it:
+# both are checked before the tag. Nothing is built here, where the job can write to the
+# repository; the workflow builds deck in jobs that cannot, and asks it its version.
+says=$(cargo metadata --locked --format-version 1 |
+  jq -r '.packages[] | select(.name == "deck" and .source == null) | .version')
+if [ "$says" != "$next" ]; then
+  echo "::error::Cargo.toml says version \"$says\", not $next"
   exit 1
 fi
 if [ "$next" != "$manifest" ]; then
