@@ -32,10 +32,14 @@ impl Mode {
     }
 }
 
+/// Whether it is a web link, fit to hand to a browser or a terminal.
+pub fn web(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(char::is_control)
+}
+
 fn hyperlink(url: &str) -> Result<String, String> {
-    if !(url.starts_with("https://") || url.starts_with("http://"))
-        || url.chars().any(char::is_control)
-    {
+    if !web(url) {
         return Err("link inválido para abrir no terminal".into());
     }
     Ok(format!(
