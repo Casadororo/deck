@@ -937,11 +937,10 @@ pub(crate) mod tests {
             effort: Some("xhigh".into()),
             prompt: "Faz o PR".into(),
         };
+        // `agy` goes on in the background: its file may be written after `run_with` returns.
         assert!(new.run_with("claude", agy).is_ok());
-        assert_eq!(
-            std::fs::read_to_string(&output).unwrap(),
-            "-p\nFaz o PR\n--model\ngemini-4-neon\n--effort\nxhigh\n"
-        );
+        let wanted = "-p\nFaz o PR\n--model\ngemini-4-neon\n--effort\nxhigh\n";
+        assert_eq!(typed_into(&output, wanted), wanted);
 
         let cont = Session::AgyContinue {
             session: "11111111-2222-3333-4444-555555555555".into(),
@@ -949,10 +948,8 @@ pub(crate) mod tests {
             cwd: dir.clone(),
         };
         assert!(cont.run_with("claude", agy).is_ok());
-        assert_eq!(
-            std::fs::read_to_string(&output).unwrap(),
-            "--conversation\n11111111-2222-3333-4444-555555555555\n-p\ncontinue\n"
-        );
+        let wanted = "--conversation\n11111111-2222-3333-4444-555555555555\n-p\ncontinue\n";
+        assert_eq!(typed_into(&output, wanted), wanted);
 
         // When the shared cli-server is reachable, deck prepends `--server` so active turns
         // survive closing or restarting deck.
@@ -980,10 +977,8 @@ pub(crate) mod tests {
             prompt: "Oi".into(),
         };
         assert!(new_shared.run_with("claude", agy).is_ok());
-        assert_eq!(
-            std::fs::read_to_string(&output).unwrap(),
-            "--server\n-p\nOi\n--model\ngemini-4-neon\n"
-        );
+        let wanted = "--server\n-p\nOi\n--model\ngemini-4-neon\n";
+        assert_eq!(typed_into(&output, wanted), wanted);
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1763,6 +1763,12 @@ pub(crate) mod tests {
         assert!(ensure_server("agy-nonexistent-binary", &dir));
 
         drop(listener);
+        // A child another test is spawning holds a copy of the listener until its `exec`, and the
+        // port accepts until then. No new child can get one now, so the wait ends.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server_running(&dir) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!server_running(&dir));
 
         // Non-agy directories skip spawning `agy server start`.
