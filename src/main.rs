@@ -115,7 +115,7 @@ deck nunca grava o login (um vencido, o claude auth status da conta renova) e o 
 pela entrada padrão. A aba vitals roda dentro do deck o vitals do PATH, que segue medindo
 atrás das outras abas: Enter e Tab lhe passam as teclas, e Ctrl+Z as devolve. Sem ele, o 2
 pergunta se você quer instalá-lo, e o y roda
-cargo install --locked --git https://github.com/victorlcampos/vitals.
+cargo install --locked --git https://github.com/victorlcampos/vitals --rev 83daf18f4092e33fcc21c836c485b51c781438eb.
 
 Suas abas: o + depois das abas, ou Abas no Ctrl+D, abre o modal das abas, com as teclas ou o
 mouse: cria uma aba com um comando do terminal, que roda nela como o vitals (htop, ou pods: watch
@@ -3567,9 +3567,19 @@ fn cycle(at: usize, len: usize, ahead: bool) -> usize {
     }
 }
 
-/// Where vitals is installed from: its repository, built by this machine's cargo, as its README
-/// says and as `deck update` builds deck.
-const VITALS_GIT: &str = "https://github.com/victorlcampos/vitals";
+/// vitals 0.2.0, by its commit: a tag can be moved, and the tip of the branch is whatever was
+/// pushed last.
+const VITALS_REV: &str = "83daf18f4092e33fcc21c836c485b51c781438eb";
+
+/// What `cargo` is given to install vitals: its repository, built by this machine's cargo.
+const VITALS_INSTALL: [&str; 6] = [
+    "install",
+    "--locked",
+    "--git",
+    "https://github.com/victorlcampos/vitals",
+    "--rev",
+    VITALS_REV,
+];
 
 /// The tabs on that this deck shows: the one ttyd opened, `inside` a browser, has no ttyd tab, as
 /// it would turn off its own page.
@@ -3591,7 +3601,7 @@ fn find_vitals() -> Option<PathBuf> {
 /// cargo's first error.
 fn install_vitals() -> Result<PathBuf, String> {
     let output = Command::new("cargo")
-        .args(["install", "--locked", "--git", VITALS_GIT])
+        .args(VITALS_INSTALL)
         .stdin(Stdio::null())
         .output()
         .map_err(|error| {
@@ -5121,6 +5131,14 @@ mod tests {
             [ui::Tab::Fleet, ui::Tab::Vitals, ui::Tab::Ttyd]
         );
         assert_eq!(shown(&all, true), [ui::Tab::Fleet, ui::Tab::Vitals]);
+    }
+
+    #[test]
+    fn vitals_is_installed_from_one_commit_the_one_help_and_the_manual_show() {
+        assert!(VITALS_INSTALL.ends_with(&["--rev", VITALS_REV]));
+        let command = format!("cargo {}", VITALS_INSTALL.join(" "));
+        assert!(HELP.contains(&command));
+        assert!(include_str!("../docs/manual.md").contains(&command));
     }
 
     #[test]
