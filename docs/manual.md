@@ -925,6 +925,12 @@ cargo fmt --check
 O CI roda os três, e o `shellcheck .github/release.sh`, em todo PR e na `main`, no `ubuntu-latest`
 do GitHub. Um PR se abre com o `gh pr create`.
 
+O workflow Audit (`.github/workflows/audit.yml`) passa o `cargo audit` no `Cargo.lock`, atrás dos
+avisos do [RustSec](https://rustsec.org). Ele roda no PR e no push para a `main` que mudam o
+`Cargo.toml` ou o `Cargo.lock`, e toda segunda. Falha com vulnerabilidade ou aviso `unsound`; os
+outros avisos (versão retirada do crates.io, pacote sem manutenção) só aparecem no log. Não é
+exigido para o merge: um aviso novo não segura um PR que não mexe em dependência.
+
 As imagens deste manual e do README vêm dos dados de demonstração dos testes: três contas,
 ana@acme.dev, ana@acme.ai e ana@acme.io, e as sessões inventadas delas.
 `DECK_PICTURES=<pasta> cargo test pictures -- --ignored` faz as da aba agents: a lista em vários
