@@ -58,7 +58,7 @@ All background sessions of every Claude Code config dir (`~/.claude`, `~/.claude
 ### 2 · Vitals
 
 [vitals](https://github.com/victorlcampos/vitals) inside deck: CPU, memory, disks and the Claude
-Code limits. Without it installed, the tab offers to install it.
+Code limits. Without it installed, the tab offers to install its 0.2.0, pinned to that commit.
 
 ### ttyd (beta)
 
@@ -131,8 +131,17 @@ Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · 
 - **Acts** on a session only through `claude` (`claude --bg`, `claude attach`, `claude rm`) or
   `agy` (`agy -p`, `agy --conversation`, `agy agentview`, `UpdateConversation` RPC /
   `agy conversations clean`), when you ask.
-- **Writes** only its own settings, in `~/.config/deck/`; the ttyd tab writes its systemd user
-  service there too, and systemd links it.
+- **Writes** its settings and state in `~/.config/deck/`, a folder only you can open on Unix; the
+  ttyd tab writes its systemd user service there too, and systemd links it. Outside that folder,
+  deck itself writes only:
+  - an `agy` conversation's `annotations/<id>.pbtxt`, when you rename it, or bring it back with
+    `X`, and no `agy` server answers;
+  - its own executable, when `deck update` or the open deck installs a new version (downloaded
+    beside it, or built in the system's temporary folder);
+  - the file you name with `--svg`.
+
+  The programs it runs for you (`claude`, `agy`, `tailscale`, and `cargo`, which installs vitals
+  and builds an update) write their own files.
 
 ## Development
 

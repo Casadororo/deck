@@ -371,7 +371,7 @@ fn settle(attach: &mut crate::embed::Embed, most: Duration, prompt: bool) {
 
 /// A session's id as Claude Code writes it, never an option: letters, digits and dashes, a letter
 /// or a digit first.
-fn valid(id: &str) -> bool {
+pub(crate) fn valid(id: &str) -> bool {
     id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
@@ -713,10 +713,11 @@ mod tests {
             }
             bodies
         });
+        let agy = crate::agy::tests::StandIn::start(&dir);
         std::fs::write(
             dir.join("daemon").join(format!("cli_{port}.json")),
             serde_json::json!({
-                "pid": std::process::id(),
+                "pid": agy.pid(),
                 "httpPort": port,
                 "csrfToken": "tok-act"
             })
