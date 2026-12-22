@@ -1,7 +1,7 @@
 //! `deck update` and `deck --version` as the user runs them: the deck `cargo test` built, copied
 //! into a temporary folder, with $DECK_REPO at a repository made here; never GitHub, never the
 //! deck installed in ~/.cargo/bin. The real thing, a merge that .github/release.sh publishes and
-//! `deck update` installs, builds deck twice and takes a minute or more:
+//! `deck update` installs, builds deck again and takes a minute or more:
 //! `cargo test --test update -- --ignored`.
 
 mod common;
@@ -199,7 +199,7 @@ fn cargo_git() -> PathBuf {
 }
 
 #[test]
-#[ignore = "builds deck twice, to publish it and to update to it, a minute or more"]
+#[ignore = "builds deck again, to update to the version published, a minute or more"]
 fn a_merge_publishes_a_version_that_update_puts_in_place_of_a_copy_of_deck() {
     let dir = scratch("update");
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));

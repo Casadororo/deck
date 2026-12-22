@@ -12,12 +12,33 @@ on:
       - "site/**"
       - ".github/workflows/pages.yml"
 
-# Read only, but for the jobs that push the tag and create the release: the build writes nothing.
+# Read only, but for the jobs that push the tag and create the release, and those build nothing: a
+# build runs the dependencies' code.
 permissions:
   contents: read
 
 jobs:
+  # Before the tag, which once pushed can be neither moved nor deleted: the merge builds, and its
+  # deck says the version in Cargo.toml, as `deck update` asks of the tag's deck.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The deck of the merge says its version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          says=$(cargo run --locked --quiet -- --version)
+          if [ "$says" != "deck $version" ]; then
+            echo "::error::deck --version says \"$says\", not \"deck $version\""
+            exit 1
+          fi
+
   tag:
+    needs: check
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -35,8 +56,7 @@ jobs:
         with:
           # Every tag, to find the highest.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The runner's cargo reads Cargo.toml and Cargo.lock: no toolchain or cache to bring.
       - name: Tag the next version
         id: tag
         run: |
@@ -71,7 +91,14 @@ jobs:
           key: release
       - run: cargo build --release --locked
       - name: The deck and its SHA-256
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
         run: |
+          says=$(target/release/deck --version)
+          if [ "$says" != "deck $VERSION" ]; then
+            echo "::error::deck --version says \"$says\", not \"deck $VERSION\""
+            exit 1
+          fi
           cp target/release/deck deck-x86_64-linux
           sha256sum deck-x86_64-linux >deck-x86_64-linux.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
