@@ -226,6 +226,11 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
   está aberto). A sessão segue, mesmo trabalhando. Uma sessão interativa do Claude Code aberta num
   terminal se renomeia lá, com `/rename`.
 
+  O deck só digita no prompt vazio do Claude Code. Se a tela da sessão mostra um menu (um pedido de
+  permissão, uma pergunta com opções, o menu do limite) ou um texto escrito e não enviado, ele não
+  digita nem uma letra, e o rodapé diz `não digitei nada em <sessão>`. Vale para o **Renomear** e
+  para o **Retomar**: responda lá e tente de novo. Num menu, um número sozinho já escolhe a opção.
+
   ![A aba agents com Ctrl+R na sessão Redesign Agendamento: o nome virou um campo sublinhado na própria linha, Redesign da agenda, com o cursor depois de da, e o rodapé diz Renomeando «Redesign Agendamento» · Enter renomeia · Esc cancela](rename.png)
 
 - **Avisos no canto.** O que pede você aparece num canto, em qualquer aba, e o terminal toca o
@@ -249,7 +254,8 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
   Code, retomar digita `continue` num `claude attach` da própria sessão, como você faria, e sai (e
   uma sessão parada por outro motivo volta com `claude respawn`); no `agy`, roda
   `agy --conversation <id> -p continue` na pasta da conversa. Ela segue a mesma sessão, com a
-  conversa, o modelo e o esforço dela, sem outra ao lado.
+  conversa, o modelo e o esforço dela, sem outra ao lado. Na hora marcada, a retomada só segue se a
+  sessão ainda está parada no limite; senão o rodapé diz que não retomou.
 - **As mesmas sessões do agent view.** As de cada conta são as que o `claude agents` dela lista:
   todas as de background que ele guarda, rodando, paradas, terminadas ou que falharam, por mais
   antigas que sejam (as encerradas com ✗, e o cartão da conta as conta). As que terminaram mas
