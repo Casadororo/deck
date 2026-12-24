@@ -312,25 +312,43 @@ impl Scanner {
         } else {
             Duration::from_millis(300)
         };
-        let live = crate::agy::list_conversations(dir, system, timeout);
-        let ids = crate::agy::conversation_ids(dir, &live);
-
-        // Identify subagent conversations so they are excluded from the top-level list and their
-        // output tokens roll up into their parent conversation.
-        let mut subagents_of: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        let mut child_ids: HashSet<String> = HashSet::new();
-        for id in &ids {
-            let Some(transcript) = crate::agy::transcript_path(dir, id) else {
+        // Inspect subagent parent links on disk first so `list_conversations` knows which idle
+        // conversations already have children to check even if they are older than the top-N list.
+        let mut direct_parents: HashMap<String, String> = HashMap::new();
+        for id in crate::agy::conversation_ids(dir, &HashMap::new()) {
+            let Some(transcript) = crate::agy::transcript_path(dir, &id) else {
                 continue;
             };
             let parent = self
                 .agy_parents
-                .entry(transcript.clone())
-                .or_insert_with(|| crate::agy::subagent_parent(&transcript))
+                .entry(transcript)
+                .or_insert_with_key(|path| crate::agy::subagent_parent(path))
                 .clone();
             if let Some(parent_id) = parent {
+                direct_parents.insert(id, parent_id);
+            }
+        }
+        let known_parents: HashSet<String> = direct_parents.values().cloned().collect();
+        let live_snap =
+            crate::agy::list_conversations(dir, system, timeout, &known_parents, full, now);
+        let live = &live_snap.conversations;
+        for (child_id, parent_id) in &live_snap.parents {
+            direct_parents
+                .entry(child_id.clone())
+                .or_insert_with(|| parent_id.clone());
+        }
+        let ids = crate::agy::conversation_ids(dir, live);
+
+        // Identify all direct and nested subagent conversations so they are excluded from the
+        // top-level list and their output tokens roll up into their root conversation.
+        let mut subagents_of: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut child_ids: HashSet<String> = HashSet::new();
+        for id in &ids {
+            if let Some(root_id) = resolve_root_parent(id, &direct_parents) {
                 child_ids.insert(id.clone());
-                subagents_of.entry(parent_id).or_default().push(transcript);
+                if let Some(transcript) = crate::agy::transcript_path(dir, id) {
+                    subagents_of.entry(root_id).or_default().push(transcript);
+                }
             }
         }
 
@@ -374,7 +392,8 @@ impl Scanner {
                 .at
                 .or_else(|| live_conv.and_then(|c| c.updated))
                 .or_else(|| hist.map(|h| h.last_ts).filter(|&ts| ts > 0))
-                .unwrap_or(db_mtime);
+                .unwrap_or(db_mtime)
+                .max(live_conv.and_then(|c| c.subagent_updated).unwrap_or(0));
             let started = live_conv
                 .and_then(|c| c.created)
                 .or_else(|| hist.map(|h| h.first_ts).filter(|&ts| ts > 0))
@@ -404,6 +423,14 @@ impl Scanner {
                     live_conv
                         .and_then(|c| c.summary.clone())
                         .filter(|s| *s != name)
+                })
+                .or_else(|| {
+                    live_conv
+                        .filter(|c| c.active_subagents > 0)
+                        .map(|c| match c.active_subagents {
+                            1 => "1 subagente rodando".into(),
+                            n => format!("{n} subagentes rodando"),
+                        })
                 });
             let cwd = hist
                 .map(|h| h.workspace.clone())
@@ -411,7 +438,7 @@ impl Scanner {
                 .unwrap_or_else(|| fallback_cwd.clone());
             let activity = crate::agy::activity(live_conv, wal_open, &turn, now, LONG_SHELL);
             let process = live_conv
-                .filter(|c| c.run_state == "RUN_STATE_RUNNING")
+                .filter(|c| c.run_state == "RUN_STATE_RUNNING" || c.active_subagents > 0)
                 .and_then(|c| crate::agents::identity_for(system, c.pid, Provider::Agy));
             let subagents = if full {
                 subagents_of
@@ -706,6 +733,23 @@ impl Scanner {
             })
             .clone()
     }
+}
+
+/// Resolves a subagent conversation id transitively up `direct_parents` (`grandchild -> child ->
+/// root`), returning `None` if `id` is already a top-level conversation. Guarded against cycles.
+fn resolve_root_parent(id: &str, direct_parents: &HashMap<String, String>) -> Option<String> {
+    let mut cur = direct_parents.get(id)?;
+    let mut seen: HashSet<&str> = HashSet::from([id]);
+    for _ in 0..16 {
+        if !seen.insert(cur.as_str()) {
+            break;
+        }
+        match direct_parents.get(cur) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    Some(cur.clone())
 }
 
 /// A session's last turn, as its transcript's end says it.
@@ -1945,6 +1989,265 @@ mod tests {
         assert_eq!(wait.needs.as_deref(), Some("Posso prosseguir?"));
         assert_eq!(wait.model.as_deref(), Some("gemini-4-carbon"));
         assert_eq!(wait.effort.as_deref(), Some("high"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_idle_parent_with_running_subagents_or_grandchildren_reports_working() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let dir = scratch("agy-subagent-working");
+        let parent_direct = "11111111-aaaa-bbbb-cccc-000000000001";
+        let child_running = "22222222-aaaa-bbbb-cccc-000000000002";
+        let parent_nested = "33333333-aaaa-bbbb-cccc-000000000003";
+        let child_idle = "44444444-aaaa-bbbb-cccc-000000000004";
+        let grandchild_running = "55555555-aaaa-bbbb-cccc-000000000005";
+        let parent_quiet = "66666666-aaaa-bbbb-cccc-000000000006";
+        let child_done = "77777777-aaaa-bbbb-cccc-000000000007";
+
+        for sub in ["daemon", "annotations", "conversations"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for id in [
+            parent_direct,
+            child_running,
+            parent_nested,
+            child_idle,
+            grandchild_running,
+            parent_quiet,
+            child_done,
+        ] {
+            fs::create_dir_all(dir.join("brain").join(id).join(".system_generated/logs")).unwrap();
+            fs::write(dir.join("conversations").join(format!("{id}.db")), b"").unwrap();
+        }
+
+        let write_transcript = |id: &str, lines: &[serde_json::Value]| {
+            fs::write(
+                dir.join("brain")
+                    .join(id)
+                    .join(".system_generated/logs/transcript.jsonl"),
+                lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+            )
+            .unwrap();
+        };
+
+        let old_ts = now() - 300;
+        let fresh_ts = now() - 5;
+        let long_brief = "briefing detalhado ".repeat(350); // > 6 KB line 1
+
+        write_transcript(
+            parent_direct,
+            &[serde_json::json!({
+                "step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": iso(old_ts),
+                "model": "gemini-4-neon-xhigh", "output_tokens": 500,
+                "content": "Subi o subagente"
+            })],
+        );
+        write_transcript(
+            child_running,
+            &[
+                serde_json::json!({
+                    "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                    "status": "DONE", "created_at": iso(old_ts),
+                    "content": format!("[Message] sender={parent_direct} priority=HIGH {long_brief}")
+                }),
+                serde_json::json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": iso(fresh_ts),
+                    "model": "gemini-4-neon-high", "output_tokens": 1100
+                }),
+            ],
+        );
+
+        write_transcript(
+            parent_nested,
+            &[serde_json::json!({
+                "step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": iso(old_ts),
+                "model": "gemini-4-neon-xhigh", "output_tokens": 400
+            })],
+        );
+        write_transcript(
+            child_idle,
+            &[
+                serde_json::json!({
+                    "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                    "status": "DONE", "created_at": iso(old_ts),
+                    "content": format!("[Message] sender={parent_nested} priority=HIGH")
+                }),
+                serde_json::json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": iso(old_ts),
+                    "model": "gemini-4-neon-high", "output_tokens": 300
+                }),
+            ],
+        );
+        write_transcript(
+            grandchild_running,
+            &[
+                serde_json::json!({
+                    "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                    "status": "DONE", "created_at": iso(fresh_ts),
+                    "content": format!("[Message] sender={child_idle} priority=HIGH")
+                }),
+                serde_json::json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": iso(fresh_ts),
+                    "model": "gemini-4-carbon-high", "output_tokens": 700
+                }),
+            ],
+        );
+
+        write_transcript(
+            parent_quiet,
+            &[serde_json::json!({
+                "step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": iso(old_ts),
+                "model": "gemini-4-carbon-high", "output_tokens": 200
+            })],
+        );
+        write_transcript(
+            child_done,
+            &[serde_json::json!({
+                "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "status": "DONE", "created_at": iso(old_ts),
+                "content": format!("[Message] sender={parent_quiet} priority=HIGH")
+            })],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let old_iso = iso(old_ts);
+        let fresh_iso = iso(fresh_ts);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_server = stop.clone();
+        // Handle top-level ListConversations + parentConversationId child queries.
+        let server = std::thread::spawn(move || {
+            while let Ok((mut sock, _)) = listener.accept() {
+                if stop_server.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body_str).unwrap_or_else(|_| serde_json::json!({}));
+                let parent_filter = parsed["parentConversationId"].as_str();
+                let body = match parent_filter {
+                    None => serde_json::json!({
+                        "conversations": [
+                            {
+                                "id": parent_direct,
+                                "metadata": {"createTime": old_iso},
+                                "annotations": {"title": "Leme"},
+                                "state": {"runState": "RUN_STATE_IDLE", "updateTime": old_iso}
+                            },
+                            {
+                                "id": parent_nested,
+                                "metadata": {"createTime": old_iso},
+                                "annotations": {"title": "Nested"},
+                                "state": {"runState": "RUN_STATE_IDLE", "updateTime": old_iso}
+                            },
+                            {
+                                "id": parent_quiet,
+                                "metadata": {"createTime": old_iso},
+                                "annotations": {"title": "Quiet"},
+                                "state": {"runState": "RUN_STATE_IDLE", "updateTime": old_iso}
+                            }
+                        ]
+                    }),
+                    Some(p) if p == parent_direct => serde_json::json!({
+                        "conversations": [{
+                            "id": child_running,
+                            "metadata": {"parentConversationId": parent_direct},
+                            "state": {"runState": "RUN_STATE_RUNNING", "updateTime": fresh_iso}
+                        }]
+                    }),
+                    Some(p) if p == parent_nested => serde_json::json!({
+                        "conversations": [{
+                            "id": child_idle,
+                            "metadata": {"parentConversationId": parent_nested},
+                            "state": {"runState": "RUN_STATE_IDLE", "updateTime": old_iso}
+                        }]
+                    }),
+                    Some(p) if p == child_idle => serde_json::json!({
+                        "conversations": [{
+                            "id": grandchild_running,
+                            "metadata": {"parentConversationId": child_idle},
+                            "state": {"runState": "RUN_STATE_RUNNING", "updateTime": fresh_iso}
+                        }]
+                    }),
+                    Some(p) if p == parent_quiet => serde_json::json!({
+                        "conversations": [{
+                            "id": child_done,
+                            "metadata": {"parentConversationId": parent_quiet},
+                            "state": {"runState": "RUN_STATE_IDLE", "updateTime": old_iso}
+                        }]
+                    }),
+                    _ => serde_json::json!({"conversations": []}),
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        let agy = crate::agy::tests::StandIn::start(&dir);
+        fs::write(
+            dir.join("daemon").join(format!("cli_{port}.json")),
+            serde_json::json!({
+                "pid": agy.pid(),
+                "httpPort": port,
+                "csrfToken": "tok-sub"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut scanner = Scanner::with_sources(vec![(dir.clone(), Provider::Agy)]);
+        let snap = scanner.scan();
+        drop(agy);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+
+        let mut ids: Vec<&str> = snap.sessions.iter().map(|s| s.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [parent_direct, parent_nested, parent_quiet],
+            "all direct (>4 KB prompt) and nested subagents must be excluded from top-level"
+        );
+
+        let direct = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == parent_direct)
+            .unwrap();
+        assert_eq!(direct.activity, Activity::Working);
+        assert_eq!(direct.updated, fresh_ts);
+        assert_eq!((direct.tokens, direct.subagents), (Some(1600), 1100));
+        assert!(direct.process.is_some());
+
+        let nested = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == parent_nested)
+            .unwrap();
+        assert_eq!(nested.activity, Activity::Working);
+        assert_eq!(nested.updated, fresh_ts);
+        assert_eq!((nested.tokens, nested.subagents), (Some(1400), 1000));
+        assert_eq!(nested.detail.as_deref(), Some("1 subagente rodando"));
+
+        let quiet = snap.sessions.iter().find(|s| s.id == parent_quiet).unwrap();
+        assert_eq!(quiet.activity, Activity::Idle);
 
         let _ = fs::remove_dir_all(&dir);
     }

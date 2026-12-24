@@ -5,9 +5,9 @@
 //! from disk, queries quota limits with `agy usage --json`, and starts, renames, resumes or
 //! archives `agy` conversations on demand.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -458,17 +458,53 @@ pub struct LiveConversation {
     pub created: Option<u64>,
     pub updated: Option<u64>,
     pub pid: u64,
+    /// Number of descendant subagent conversations currently running/cancelling under this
+    /// top-level conversation while the parent itself may be idle waiting for their replies.
+    pub active_subagents: usize,
+    /// Most recent `updateTime` among currently running descendant subagents, if any.
+    pub subagent_updated: Option<u64>,
 }
 
-/// Queries live daemons of `dir` for non-archived top-level conversations.
+/// Top-level live conversations plus any `child_id -> parent_id` links observed from the daemon.
+#[derive(Clone, Debug, Default)]
+pub struct LiveSnapshot {
+    pub conversations: HashMap<String, LiveConversation>,
+    pub parents: HashMap<String, String>,
+}
+
+/// Maximum number of top-level idle conversations per daemon checked for running subagents (in
+/// addition to any conversation already known to have subagents on disk).
+const MAX_IDLE_PARENT_QUERIES: usize = 30;
+/// Maximum descendant depth traversed when looking for running subagents (`parent -> child -> ...`).
+const MAX_SUBAGENT_DEPTH: usize = 4;
+/// Maximum child `ListConversations` RPCs issued under a single top-level conversation per scan.
+const MAX_SUBAGENT_QUERIES_PER_ROOT: usize = 16;
+
+fn is_running_state(state: &str) -> bool {
+    matches!(state, "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING")
+}
+
+/// Queries live daemons of `dir` for non-archived top-level conversations, and when
+/// `check_subagents` is true, also inspects child/descendant subagents of idle conversations via
+/// `ListConversations(parentConversationId)` so a parent waiting on a running subagent still
+/// reports as working.
 pub fn list_conversations(
     dir: &Path,
     system: &System,
     timeout: Duration,
-) -> HashMap<String, LiveConversation> {
+    known_parents: &HashSet<String>,
+    check_subagents: bool,
+    now: u64,
+) -> LiveSnapshot {
     let mut found: HashMap<String, LiveConversation> = HashMap::new();
+    let mut parents: HashMap<String, String> = HashMap::new();
+    let mut inline_children: Vec<(String, String, String, Option<u64>, u64)> = Vec::new();
+    let mut daemon_roots: Vec<(Daemon, Vec<String>)> = Vec::new();
+
     for daemon in daemons(dir, system) {
         let mut page_token = String::new();
+        let mut roots = Vec::new();
+        let mut root_seen: HashSet<String> = HashSet::new();
         for _ in 0..5 {
             let mut req = json!({ "pageSize": 100, "includeArchived": false });
             if !page_token.is_empty() {
@@ -484,29 +520,43 @@ pub fn list_conversations(
                 let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
                     continue;
                 };
-                // Skip child subagent conversations if any appear.
-                if item["metadata"]["parentConversationId"]
+                let run_state = item["state"]["runState"]
                     .as_str()
-                    .is_some_and(|parent| !parent.is_empty())
+                    .unwrap_or("RUN_STATE_IDLE")
+                    .to_string();
+                let updated = item["state"]["updateTime"].as_str().and_then(parse_iso);
+                if let Some(parent) = item["metadata"]["parentConversationId"]
+                    .as_str()
+                    .filter(|parent| !parent.is_empty())
                 {
+                    parents.insert(id.to_string(), parent.to_string());
+                    inline_children.push((
+                        id.to_string(),
+                        parent.to_string(),
+                        run_state,
+                        updated,
+                        daemon.pid,
+                    ));
                     continue;
+                }
+                if root_seen.insert(id.to_string()) {
+                    roots.push(id.to_string());
                 }
                 let conv = LiveConversation {
                     title: clean_text(&item["annotations"], "title"),
                     summary: clean_text(&item["state"], "summary"),
-                    run_state: item["state"]["runState"]
-                        .as_str()
-                        .unwrap_or("RUN_STATE_IDLE")
-                        .to_string(),
+                    run_state,
                     archived: item["annotations"]["archived"].as_bool().unwrap_or(false),
                     created: item["metadata"]["createTime"].as_str().and_then(parse_iso),
-                    updated: item["state"]["updateTime"].as_str().and_then(parse_iso),
+                    updated,
                     pid: daemon.pid,
+                    active_subagents: 0,
+                    subagent_updated: None,
                 };
                 match found.get(id) {
                     Some(existing)
-                        if existing.run_state == "RUN_STATE_RUNNING"
-                            && conv.run_state != "RUN_STATE_RUNNING" => {}
+                        if is_running_state(&existing.run_state)
+                            && !is_running_state(&conv.run_state) => {}
                     Some(existing)
                         if existing.run_state == conv.run_state
                             && existing.updated > conv.updated => {}
@@ -523,8 +573,132 @@ pub fn list_conversations(
                 None => break,
             }
         }
+        if !roots.is_empty() {
+            daemon_roots.push((daemon, roots));
+        }
     }
-    found
+
+    let mut counted_active: HashSet<(String, String)> = HashSet::new();
+
+    // Roll up any child conversations that appeared directly in top-level responses.
+    for (child_id, parent_id, run_state, updated, pid) in inline_children {
+        if !is_running_state(&run_state) {
+            continue;
+        }
+        let mut root_id = parent_id;
+        let mut hops = 0usize;
+        while hops < 16 {
+            let Some(next) = parents.get(&root_id) else {
+                break;
+            };
+            if next == &root_id {
+                break;
+            }
+            root_id = next.clone();
+            hops += 1;
+        }
+        if counted_active.insert((root_id.clone(), child_id))
+            && let Some(root) = found.get_mut(&root_id)
+        {
+            root.active_subagents += 1;
+            root.subagent_updated = match (root.subagent_updated, updated) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if !is_running_state(&root.run_state) {
+                root.pid = pid;
+            }
+        }
+    }
+
+    // `ListConversations` omits child subagent conversations unless queried with
+    // `parentConversationId`. For idle top-level conversations, check whether any child or
+    // descendant subagent is currently running.
+    if check_subagents {
+        for (daemon, roots) in daemon_roots {
+            let mut idle_checked = 0usize;
+            for root_id in roots {
+                let already_running = found
+                    .get(&root_id)
+                    .is_some_and(|conv| is_running_state(&conv.run_state));
+                if already_running {
+                    continue;
+                }
+                let known = known_parents.contains(&root_id);
+                if !known {
+                    if idle_checked >= MAX_IDLE_PARENT_QUERIES {
+                        continue;
+                    }
+                    idle_checked += 1;
+                }
+                let mut queue: VecDeque<(String, usize)> = VecDeque::from([(root_id.clone(), 0)]);
+                let mut seen: HashSet<String> = HashSet::from([root_id.clone()]);
+                let mut queries = 0usize;
+                while let Some((parent_id, depth)) = queue.pop_front() {
+                    if depth >= MAX_SUBAGENT_DEPTH || queries >= MAX_SUBAGENT_QUERIES_PER_ROOT {
+                        break;
+                    }
+                    queries += 1;
+                    let req = json!({
+                        "parentConversationId": parent_id,
+                        "pageSize": 100,
+                        "includeArchived": false,
+                    });
+                    let Ok(resp) = rpc(&daemon, "ListConversations", &req, timeout) else {
+                        break;
+                    };
+                    let Some(children) = resp["conversations"].as_array() else {
+                        break;
+                    };
+                    for child in children {
+                        let Some(child_id) = child["id"].as_str().filter(|id| !id.is_empty())
+                        else {
+                            continue;
+                        };
+                        parents
+                            .entry(child_id.to_string())
+                            .or_insert_with(|| parent_id.clone());
+                        if !seen.insert(child_id.to_string()) {
+                            continue;
+                        }
+                        let child_state = child["state"]["runState"]
+                            .as_str()
+                            .unwrap_or("RUN_STATE_IDLE");
+                        let child_updated =
+                            child["state"]["updateTime"].as_str().and_then(parse_iso);
+                        let running = is_running_state(child_state);
+                        if running
+                            && counted_active.insert((root_id.clone(), child_id.to_string()))
+                            && let Some(root) = found.get_mut(&root_id)
+                        {
+                            root.active_subagents += 1;
+                            root.subagent_updated = match (root.subagent_updated, child_updated) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                            if !is_running_state(&root.run_state) {
+                                root.pid = daemon.pid;
+                            }
+                        }
+                        // Descend into children that are running, already known to have
+                        // subagents on disk, or updated in the last minute (newly spawned
+                        // grandchild whose transcript may not exist on disk yet).
+                        let maybe_has_children = running
+                            || known_parents.contains(child_id)
+                            || child_updated.is_some_and(|ts| now.saturating_sub(ts) <= 60);
+                        if depth + 1 < MAX_SUBAGENT_DEPTH && maybe_has_children {
+                            queue.push_back((child_id.to_string(), depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LiveSnapshot {
+        conversations: found,
+        parents,
+    }
 }
 
 /// Calls `ConversationService/UpdateConversation` on the first reachable live daemon of `dir`.
@@ -1014,21 +1188,26 @@ pub fn split_model_effort(model: &str) -> (String, Option<String>) {
 }
 
 /// If a `brain/<id>/.system_generated/logs/transcript.jsonl` belongs to a subagent spawned by
-/// another conversation, returns the parent conversation's ID.
+/// another conversation, returns the parent conversation's ID. Reads the complete first line so
+/// subagents with initial prompts longer than 4 KB are still recognized.
 pub fn subagent_parent(transcript: &Path) -> Option<String> {
-    let mut file = fs::File::open(transcript).ok()?;
-    let mut buf = vec![0u8; 4096];
-    let n = file.read(&mut buf).ok()?;
-    let head = String::from_utf8_lossy(&buf[..n]);
-    let first = head.lines().next()?;
-    let value: Value = serde_json::from_str(first).ok()?;
+    let file = fs::File::open(transcript).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut first = String::new();
+    if reader.read_line(&mut first).ok()? == 0 {
+        return None;
+    }
+    let value: Value = serde_json::from_str(first.trim_end()).ok()?;
     if value["source"] != "SYSTEM" || value["type"] != "SYSTEM_MESSAGE" {
         return None;
     }
     let content = value["content"].as_str()?;
     let after = content.split_once("sender=")?.1;
     let sender = after.split_whitespace().next()?;
-    (!sender.is_empty()).then(|| sender.to_string())
+    if sender.is_empty() || sender == "system" || sender.contains('/') {
+        return None;
+    }
+    Some(sender.to_string())
 }
 
 /// What the end of an `agy` transcript says about its latest turn.
@@ -1222,8 +1401,9 @@ impl TranscriptTail {
     }
 }
 
-/// Computes `Activity` for an `agy` conversation from live daemon state, transcript cues, and
-/// whether a DB WAL file indicates an active open session.
+/// Computes `Activity` for an `agy` conversation from live daemon state (including running
+/// descendant subagents), transcript cues, and whether a DB WAL file indicates an active open
+/// session.
 pub fn activity(
     live: Option<&LiveConversation>,
     wal_open: bool,
@@ -1235,27 +1415,25 @@ pub fn activity(
         return Activity::Waiting;
     }
     if let Some(live) = live {
-        match live.run_state.as_str() {
-            "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING" => return Activity::Working,
-            _ => {
-                if let Some(since) = turn.shell_since {
-                    return if now.saturating_sub(since) > long_shell {
-                        Activity::LongShell
-                    } else {
-                        Activity::Shell
-                    };
-                }
-                let recent = turn
-                    .at
-                    .or(live.updated)
-                    .is_some_and(|at| now.saturating_sub(at) <= 15 * 60);
-                return if wal_open || recent {
-                    Activity::Idle
-                } else {
-                    Activity::Gone
-                };
-            }
+        if is_running_state(&live.run_state) || live.active_subagents > 0 {
+            return Activity::Working;
         }
+        if let Some(since) = turn.shell_since {
+            return if now.saturating_sub(since) > long_shell {
+                Activity::LongShell
+            } else {
+                Activity::Shell
+            };
+        }
+        let recent = turn
+            .at
+            .or(live.updated)
+            .is_some_and(|at| now.saturating_sub(at) <= 15 * 60);
+        return if wal_open || recent {
+            Activity::Idle
+        } else {
+            Activity::Gone
+        };
     }
     Activity::Gone
 }
@@ -1403,6 +1581,8 @@ pub(crate) mod tests {
                     created: None,
                     updated: None,
                     pid: 1,
+                    active_subagents: 0,
+                    subagent_updated: None,
                 };
                 (id.to_string(), conversation)
             })
@@ -1774,6 +1954,89 @@ pub(crate) mod tests {
         // Non-agy directories skip spawning `agy server start`.
         let empty = scratch("agy-not-a-dir");
         assert!(!ensure_server("agy-nonexistent-binary", &empty));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_parent_handles_long_initial_prompts_and_ignores_task_or_system_senders() {
+        let dir = scratch("agy-subagent-long");
+        fs::create_dir_all(&dir).unwrap();
+        let long_brief = "detalhe ".repeat(800); // > 6 KB first line
+        let long_sub = dir.join("long.jsonl");
+        fs::write(
+            &long_sub,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "content": format!("[Message] timestamp=2026-12-24T17:00:00Z sender=parent-long-123 priority=HIGH content={long_brief}")
+                })
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            subagent_parent(&long_sub).as_deref(),
+            Some("parent-long-123")
+        );
+
+        let task_msg = dir.join("task.jsonl");
+        fs::write(
+            &task_msg,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "[Message] sender=conv-1/task-99 priority=HIGH"
+                })
+            ),
+        )
+        .unwrap();
+        assert_eq!(subagent_parent(&task_msg), None);
+
+        let sys_msg = dir.join("sys.jsonl");
+        fs::write(
+            &sys_msg,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "[Message] sender=system priority=LOW"
+                })
+            ),
+        )
+        .unwrap();
+        assert_eq!(subagent_parent(&sys_msg), None);
+
+        // Idle parent with an active subagent reports Working, unless the parent needs user input.
+        let idle_with_sub = LiveConversation {
+            title: Some("Leme".into()),
+            summary: None,
+            run_state: "RUN_STATE_IDLE".into(),
+            archived: false,
+            created: Some(100),
+            updated: Some(100),
+            pid: 1,
+            active_subagents: 1,
+            subagent_updated: Some(200),
+        };
+        assert_eq!(
+            activity(Some(&idle_with_sub), false, &AgyTurn::default(), 210, 1800),
+            Activity::Working
+        );
+        let needs_turn = AgyTurn {
+            needs: Some("Posso continuar?".into()),
+            ..AgyTurn::default()
+        };
+        assert_eq!(
+            activity(Some(&idle_with_sub), false, &needs_turn, 210, 1800),
+            Activity::Waiting
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
