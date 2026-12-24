@@ -358,6 +358,11 @@ impl Scanner {
                 continue;
             }
             let live_conv = live.get(&id);
+            // Deleted, with only its transcript left. A subagent's still counts above: its tokens
+            // were spent all the same.
+            if live_conv.is_none() && !crate::agy::saved(dir, &id) {
+                continue;
+            }
             let annotation =
                 crate::agy::read_annotation(&dir.join("annotations").join(format!("{id}.pbtxt")));
             if annotation.archived || live_conv.is_some_and(|conv| conv.archived) {
@@ -1989,6 +1994,78 @@ mod tests {
         assert_eq!(wait.needs.as_deref(), Some("Posso prosseguir?"));
         assert_eq!(wait.model.as_deref(), Some("gemini-4-carbon"));
         assert_eq!(wait.effort.as_deref(), Some("high"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agy_conversation_deleted_leaves_the_list_though_its_transcript_stays() {
+        let dir = scratch("agy-deleted");
+        let kept = "11111111-2222-3333-4444-000000000001";
+        let old_format = "11111111-2222-3333-4444-000000000002";
+        let deleted = "11111111-2222-3333-4444-000000000003";
+        let deleted_child = "11111111-2222-3333-4444-000000000004";
+        let orphan = "11111111-2222-3333-4444-000000000005";
+
+        let conversations = dir.join("conversations");
+        fs::create_dir_all(&conversations).unwrap();
+        let write_transcript = |id: &str, first: serde_json::Value, tokens: u64| {
+            let logs = dir.join("brain").join(id).join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            let answer = serde_json::json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": iso(now() - 30),
+                "model": "gemini-4-neon-high", "output_tokens": tokens
+            });
+            fs::write(
+                logs.join("transcript.jsonl"),
+                format!("{first}\n{answer}\n"),
+            )
+            .unwrap();
+        };
+        let asked = || {
+            serde_json::json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "created_at": iso(now() - 60), "content": "Arruma os testes"
+            })
+        };
+        let sent_by = |parent: &str| {
+            serde_json::json!({
+                "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "status": "DONE", "created_at": iso(now() - 60),
+                "content": format!("[Message] sender={parent} priority=HIGH")
+            })
+        };
+        write_transcript(kept, asked(), 500);
+        write_transcript(old_format, asked(), 100);
+        write_transcript(deleted, asked(), 900);
+        write_transcript(deleted_child, sent_by(kept), 70);
+        write_transcript(orphan, sent_by(deleted), 30);
+        for file in [
+            format!("{kept}.db"),
+            format!("{old_format}.pb"),
+            format!("{deleted}.db"),
+        ] {
+            fs::write(conversations.join(file), b"").unwrap();
+        }
+        // What `agy conversations clean` does: the file goes, `brain/<id>` stays.
+        fs::remove_file(conversations.join(format!("{deleted}.db"))).unwrap();
+
+        let mut scanner = Scanner::with_sources(vec![(dir.clone(), Provider::Agy)]);
+        let snap = scanner.scan();
+
+        let mut ids: Vec<&str> = snap.sessions.iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [kept, old_format],
+            "the deleted one and its subagent are out"
+        );
+        let parent = snap.sessions.iter().find(|s| s.id == kept).unwrap();
+        assert_eq!(
+            parent.subagents, 70,
+            "a deleted subagent's tokens still count"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
