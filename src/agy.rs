@@ -1439,8 +1439,9 @@ pub fn activity(
 }
 
 /// Discovers conversation IDs present in `<dir>` across live daemons, `conversations/*.db`, and
-/// `brain/*/`. Every id deck acts on comes from here, and goes to `agy`'s command line and into a
-/// file name: one that is not an id (`agents::valid`) is left out.
+/// `brain/*/`, where the ones deleted stay (`saved` tells them apart). Every id deck acts on comes
+/// from here, and goes to `agy`'s command line and into a file name: one that is not an id
+/// (`agents::valid`) is left out.
 pub fn conversation_ids(dir: &Path, live: &HashMap<String, LiveConversation>) -> Vec<String> {
     let mut ids: HashSet<String> = live.keys().cloned().collect();
     if let Ok(entries) = fs::read_dir(dir.join("conversations")) {
@@ -1470,6 +1471,17 @@ pub fn conversation_ids(dir: &Path, live: &HashMap<String, LiveConversation>) ->
         .collect();
     list.sort();
     list
+}
+
+/// Whether `agy` still keeps the conversation: its file, `<id>.db`, or `<id>.pb` in the older
+/// format, which `agy conversations list` shows too. `agy` writes the file before `brain/<id>`, and
+/// `agy conversations clean` deletes it but leaves `brain/<id>`, transcript included, so a folder
+/// there alone is a conversation deleted.
+pub fn saved(dir: &Path, id: &str) -> bool {
+    let conversations = dir.join("conversations");
+    ["db", "pb"]
+        .iter()
+        .any(|format| conversations.join(format!("{id}.{format}")).is_file())
 }
 
 /// Default fallback workspace from `<dir>/settings.json` (`trustedWorkspaces[0]`).

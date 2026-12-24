@@ -1957,7 +1957,8 @@ impl App {
         });
     }
 
-    /// X: the agents Ctrl+X killed, the last first, but the ones already back.
+    /// X: the agents Ctrl+X killed, the last first, but the ones already back and the `agy`
+    /// conversations deleted since, which nothing brings back.
     fn open_killed(&mut self) -> Option<String> {
         let back: std::collections::HashSet<&str> = self
             .snap
@@ -1970,6 +1971,9 @@ impl App {
             .killed()
             .into_iter()
             .filter(|dead| !back.contains(dead.session.as_str()))
+            .filter(|dead| {
+                dead.provider != agy::Provider::Agy || agy::saved(&dead.dir, &dead.session)
+            })
             .collect();
         if dead.is_empty() {
             let key = self.keys.label(keys::Action::Stop, self.tab);
@@ -6272,7 +6276,7 @@ mod tests {
             Ok(embed)
         };
         let claude_dir = PathBuf::from("/home/ana/.claude");
-        let agy_dir = PathBuf::from("/home/ana/.gemini/antigravity-cli");
+        let agy_dir = dir.join("antigravity-cli");
         app.accounts = fleet::Account::of_sources(&[
             (claude_dir.clone(), agy::Provider::Claude),
             (agy_dir.clone(), agy::Provider::Agy),
@@ -6372,8 +6376,16 @@ mod tests {
             Next::Stop(agents::Stop::AgyArchive { ref session, .. }) if session == &agy_session.id
         ));
         app.stopped(Ok("conversa 3ab36954 arquivada no agy".into()));
-        // Remove from live snapshot so X shows it as recoverable.
+        // Remove from live snapshot so X shows it as recoverable, while `agy` keeps its file.
         app.set(Snapshot::default());
+        press(&mut app, KeyCode::Char('X'));
+        assert!(
+            app.killed.is_none(),
+            "deleted from agy: nothing to bring back"
+        );
+        let conversations = agy_dir.join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::write(conversations.join(format!("{}.db", agy_session.id)), b"").unwrap();
         press(&mut app, KeyCode::Char('X'));
         assert!(app.killed.is_some());
         press(&mut app, KeyCode::Enter);

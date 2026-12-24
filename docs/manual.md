@@ -317,7 +317,8 @@ No Claude Code, a sessão, rodando ou já encerrada, sai pelo `claude rm`, na co
 worktree dela. Num worktree com commits que não subiram, o Claude Code recusa, e o rodapé mostra o
 que ele disse: nada é descartado. No `agy`, com um daemon ativo, o `Ctrl+X` arquiva a conversa via
 `UpdateConversation` (e o `X` a desarquiva na hora); sem daemon ativo, remove com
-`agy conversations clean --yes <id>`.
+`agy conversations clean --yes <id>`. Uma conversa apagada do `agy`, pelo deck ou fora dele, sai da
+lista e do `X`: o que fica dela no disco é só o transcript.
 
 **Trazer de volta** (`agent:recover`, `X`) abre a lista das sessões que o `Ctrl+X` matou, a última
 primeiro, com o nome, o repositório, a conta e há quanto tempo morreu; embaixo, a pasta, o modelo e
@@ -815,8 +816,10 @@ está em [Estado salvo](#estado-salvo).
   `annotations/<id>.pbtxt`, pasta de trabalho e pedidos em `history.jsonl`, e último turno, modelo,
   esforço, perguntas (`ask_question` / aprovações), shells em background, tokens (incluindo
   subagentes ligados por `sender=<id>`) e PRs (`gh pr` / `git push`) em
-  `brain/<id>/.system_generated/logs/transcript.jsonl`. O e-mail e os limites de 5 horas e da
-  semana dos modelos Gemini vêm de `agy login --status` e `agy usage --json`, a cada 5 min
+  `brain/<id>/.system_generated/logs/transcript.jsonl`. Só é sessão a conversa que um daemon lista ou
+  que tem o arquivo dela em `conversations/` (`<id>.db`, ou `<id>.pb` no formato antigo), porque o
+  `agy conversations clean` apaga o arquivo e deixa o `brain/<id>`. O e-mail e os limites de 5 horas
+  e da semana dos modelos Gemini vêm de `agy login --status` e `agy usage --json`, a cada 5 min
   enquanto a aba agents está aberta.
 - **Abre na hora.** A primeira tela vem com as sessões, lidas só no fim de cada transcript. A
   leitura inteira deles, para os PRs e os tokens dos subagentes, quase 1 s na primeira vez, roda
