@@ -3839,6 +3839,10 @@ const PASTE_CLOSE: [char; 5] = ['[', '2', '0', '1', '~'];
 fn paste_char(key: KeyEvent) -> Option<(char, bool)> {
     let key = normalize_key(key);
     let mods = key.modifiers;
+    // A pasted LF: the Windows console turns the byte into the key that types it, Ctrl+Enter.
+    if key.code == KeyCode::Enter && mods == KeyModifiers::CONTROL {
+        return Some(('\n', false));
+    }
     if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
         return None;
     }
@@ -3857,7 +3861,8 @@ fn paste_char(key: KeyEvent) -> Option<(char, bool)> {
 /// On Windows, `crossterm` reads Win32 `INPUT_RECORD`s via `ReadConsoleInputW` without
 /// `ENABLE_VIRTUAL_TERMINAL_INPUT`, so it never emits `Event::Paste`. Pasting in Windows Terminal
 /// or ConHost delivers clipboard text either as a rapid burst of `KeyEvent`s (where every newline
-/// arrives as `KeyCode::Enter` and would otherwise submit immediately) or as literal
+/// arrives as `KeyCode::Enter`, or as `Ctrl+Enter` from a terminal that pastes LF, as Alacritty
+/// does, and would otherwise submit immediately) or as literal
 /// `ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~` key events, and delivers non-ASCII Unicode characters via
 /// synthetic `VK_MENU` `KeyEventKind::Release` events without a preceding `Press`.
 #[derive(Default)]
@@ -6677,5 +6682,41 @@ mod tests {
             .coalesce(release_ev(KeyCode::Char('é'), none), true, |_| Ok(None))
             .unwrap();
         assert_eq!(ev, press_ev(KeyCode::Char('é'), none));
+    }
+
+    /// The keys the Windows console makes of the bytes Alacritty pastes, as recorded: LF is
+    /// `Ctrl+Enter`, and CRLF is `Enter` and then `Ctrl+Enter`.
+    #[test]
+    fn windows_paste_with_lf_or_crlf_stays_one_paste() {
+        let press = |code, mods| Event::Key(KeyEvent::new(code, mods));
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        let keys = |text: &str| -> VecDeque<Event> {
+            text.chars()
+                .map(|c| match c {
+                    '\r' => press(KeyCode::Enter, none),
+                    '\n' => press(KeyCode::Enter, ctrl),
+                    c => press(KeyCode::Char(c), none),
+                })
+                .collect()
+        };
+        for (pasted, text) in [
+            ("um\ndois\n\ntres\n", "um\ndois\n\ntres\n"),
+            ("um\r\ndois\r\n\r\ntres", "um\ndois\n\ntres"),
+            ("\num\ndois", "\num\ndois"),
+        ] {
+            let mut c = InputCoalescer::default();
+            let mut queue = keys(pasted);
+            let first = queue.pop_front().unwrap();
+            let ev = c.coalesce(first, true, |_| Ok(queue.pop_front())).unwrap();
+            assert_eq!(ev, Event::Paste(text.into()), "{pasted:?}");
+            assert_eq!(c.pop_pending(), None, "{pasted:?}");
+        }
+
+        // Ctrl+Enter typed, alone, is still the key.
+        let mut c = InputCoalescer::default();
+        let typed = press(KeyCode::Enter, ctrl);
+        let ev = c.coalesce(typed.clone(), true, |_| Ok(None)).unwrap();
+        assert_eq!(ev, typed);
     }
 }
