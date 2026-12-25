@@ -125,10 +125,10 @@ nada. Tudo fica em ~/.config/deck/tabs, uma aba por linha, um - antes das deslig
 também edita.
 
 Atualizar: cada merge na main publica uma versão, com uma tag vX.Y.Z e, minutos depois, uma
-release com o deck pronto para Linux x86_64. Nele, a versão mais nova é a da última release,
-que o deck update baixa com o curl e confere pelo SHA-256 dela. Em outro sistema, sem o curl, ou
-quando o deck da release não roda aqui (glibc anterior à 2.34), a mais nova é a tag mais alta,
-que o deck update compila com o git e o cargo desta máquina (cargo install --git --tag
+release com o deck pronto para Linux e Windows x86_64. Neles, a versão mais nova é a da última
+release, que o deck update baixa com o curl e confere pelo SHA-256 dela. Em outro sistema, sem
+o curl, ou quando o deck da release não roda aqui (glibc anterior à 2.34), a mais nova é a tag
+mais alta, que o deck update compila com o git e o cargo desta máquina (cargo install --git --tag
 --locked). O deck novo só entra no lugar deste depois de dizer a versão nova; se algo falhar,
 este fica como está. $DECK_REPO troca o repositório e compila dele (o padrão é
 https://github.com/Casadororo/deck.git).
@@ -5212,7 +5212,9 @@ mod tests {
         assert!(include_str!("../docs/manual.md").contains(&command));
     }
 
+    /// Its vitals is a script of sh.
     #[test]
+    #[cfg(unix)]
     fn the_vitals_tab_runs_vitals_and_without_it_offers_to_install_it() {
         let dir = scratch("vitals");
         let mut app = open(&dir);
@@ -5245,7 +5247,6 @@ mod tests {
             "#!/bin/sh\nstty raw -echo; echo vitals de teste; exec od -An -c -w1\n",
         )
         .unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&vitals, std::fs::Permissions::from_mode(0o755)).unwrap();

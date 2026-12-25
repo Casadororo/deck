@@ -88,6 +88,13 @@ curl -fL https://github.com/Casadororo/deck/releases/latest/download/deck-x86_64
 It runs on any Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+), needs `~/.local/bin` on
 your PATH and, from then on, updates itself.
 
+On Windows x86_64, in PowerShell, with `%USERPROFILE%\.local\bin` on your PATH:
+
+```powershell
+$bin = "$HOME\.local\bin"; mkdir -Force $bin | Out-Null
+curl.exe -fL https://github.com/Casadororo/deck/releases/latest/download/deck-x86_64-windows.exe -o "$bin\deck.exe"
+```
+
 Anywhere else, build it with Rust 1.88 or newer:
 
 ```sh

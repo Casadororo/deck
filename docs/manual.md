@@ -549,6 +549,13 @@ Ubuntu, o `~/.profile` a põe lá quando ela existe, a partir do próximo login.
 compilado no Ubuntu 22.04 e roda em todo Linux com glibc 2.34 ou mais nova (Ubuntu 22.04+, Debian
 12+). Dali em diante ele se atualiza sozinho ([Atualizar](#atualizar)).
 
+No Windows x86_64, também, pelo PowerShell, com a pasta `%USERPROFILE%\.local\bin` no PATH:
+
+```powershell
+$bin = "$HOME\.local\bin"; mkdir -Force $bin | Out-Null
+curl.exe -fL https://github.com/Casadororo/deck/releases/latest/download/deck-x86_64-windows.exe -o "$bin\deck.exe"
+```
+
 Em outro sistema, ou para compilar você mesmo, o cargo instala do código:
 
 ```sh
@@ -572,12 +579,12 @@ deck --version        # a versão deste deck
 ```
 
 Cada merge na `main` publica uma versão ([Publicar uma versão](#publicar-uma-versão)): uma tag
-`vX.Y.Z` e, minutos depois, uma release do GitHub com o deck pronto para Linux x86_64. O deck baixa
-a release das páginas públicas dela com o `curl` da máquina, sem login:
+`vX.Y.Z` e, minutos depois, uma release do GitHub com o deck pronto para Linux e Windows x86_64. O
+deck baixa a release das páginas públicas dela com o `curl` da máquina, sem login:
 
-- **No Linux x86_64, com o `curl`**, a versão mais nova é a da última release (a tag para onde o
-  GitHub manda o `releases/latest`). O `deck update` baixa o `deck-x86_64-linux` dela numa pasta ao
-  lado do deck e confere o SHA-256 com o `deck-x86_64-linux.sha256` da release. Uma versão só
+- **No Linux e no Windows x86_64, com o `curl`**, a versão mais nova é a da última release (a tag para onde o
+  GitHub manda o `releases/latest`). O `deck update` baixa o `deck-x86_64-linux`, ou o
+  `deck-x86_64-windows.exe`, numa pasta ao lado do deck e confere o SHA-256 com o `.sha256` da release. Uma versão só
   aparece quando a release dela já tem o deck pronto.
 - **Em outro sistema, sem o `curl` ou sem rede até o GitHub**, a versão mais nova é a tag `vX.Y.Z` mais
   alta do repositório, sem contar as pré-versões (`v1.0.0-rc.1`), e o `git ls-remote` lê as tags
@@ -594,6 +601,10 @@ estava, e os decks já abertos seguem na versão antiga até fechar. `$DECK_REPO
 e faz o `deck update` compilar dele: o https, um fork ou uma cópia local (`file:///...`); o padrão
 é `https://github.com/Casadororo/deck.git`.
 
+O Windows não deixa gravar por cima de um programa aberto. Nele, o deck antigo é antes renomeado
+para `.deck-update-<número>.old`, na mesma pasta, e volta se o novo não puder entrar. A atualização
+seguinte apaga os que nenhum deck aberto usa mais.
+
 O download e a compilação usam pastas ao lado do deck (`.deck-update-<número>.download` e
 `.deck-update-<número>.build`). Elas são criadas na hora, só para o seu usuário, e apagadas no fim.
 Um `Ctrl+C` ou uma queda no meio pode deixar uma delas para trás. Ela não impede a próxima
@@ -602,7 +613,7 @@ ele avisa e não muda nada.
 
 O deck aberto também se atualiza sozinho, como o Claude Code. De hora em hora, contada entre todos
 os decks abertos, ele roda em segundo plano o `deck update --quiet`: o mesmo `deck update`, sem
-perguntar nada e, quando compila, com o cargo na prioridade mais baixa (`nice`). O git não pede
+perguntar nada e, quando compila, com o cargo na prioridade mais baixa (`nice`, ou a classe ociosa no Windows). O git não pede
 senha, e o git não pede a frase da chave SSH: sem a chave no ssh-agent, a compilação não
 acontece. Tudo o que ele diz vai para `~/.config/deck/update.log`, nada para a tela, e ele termina
 mesmo que você feche o deck no meio. Com o deck novo no lugar, o rodapé avisa
@@ -958,7 +969,7 @@ cargo fmt --check
 ```
 
 O CI roda os três, e o `shellcheck .github/release.sh`, em todo PR e na `main`, no `ubuntu-latest`
-do GitHub. Um PR se abre com o `gh pr create`.
+do GitHub, e o `clippy` e os testes também no `windows-latest`. Um PR se abre com o `gh pr create`.
 
 O workflow Audit (`.github/workflows/audit.yml`) passa o `cargo audit` no `Cargo.lock`, atrás dos
 avisos do [RustSec](https://rustsec.org). Ele roda no PR e no push para a `main` que mudam o
@@ -990,7 +1001,7 @@ gravam nada, nem o tema de `--theme`: uma foto da tela é uma olhada, não uma m
 ### Publicar uma versão
 
 Cada merge na `main` publica uma versão sozinha. O workflow Release
-(`.github/workflows/release.yml`) tem quatro jobs:
+(`.github/workflows/release.yml`) tem cinco jobs:
 
 1. **`check`** compila o deck da merge e confere que o `--version` diz a versão do `Cargo.toml`,
    antes de existir tag.
@@ -999,7 +1010,9 @@ Cada merge na `main` publica uma versão sozinha. O workflow Release
 3. **`deck`** compila o deck da tag num contêiner `ubuntu:22.04`, para rodar em todo Linux com
    glibc 2.34 ou mais nova, e sobe o `deck-x86_64-linux` e o `deck-x86_64-linux.sha256` como
    artefato. O `DECK_RELEASE` do build diz ao deck que ele é de release, e que se atualiza sozinho.
-4. **`publish`** cria a release do GitHub da tag com os arquivos do artefato, e a partir daí o
+4. **`windows`** faz o mesmo no `windows-latest`, com o `deck-x86_64-windows.exe`, que leva o runtime
+   do C dentro dele e não pede o Visual C++ instalado.
+5. **`publish`** cria a release do GitHub da tag com os arquivos dos dois, e a partir daí o
    `deck update` a baixa.
 
 A trava `release` cobre só o job `tag`: a tag da merge seguinte sai enquanto o deck da anterior
@@ -1016,7 +1029,7 @@ compila.
   na última versão que um PR escreveu.
 - **Conferências.** Antes da tag, o job `check` compila o deck da merge e confere o `--version`, e
   o `release.sh` confere que o `Cargo.toml` diz a versão nova e que o `Cargo.lock` combina com ele.
-  Depois da tag, o job `deck` confere que o deck compilado diz a versão dela, como o `deck update`
+  Depois da tag, os jobs `deck` e `windows` conferem que o deck compilado diz a versão dela, como o `deck update`
   confere antes da troca; se não disser, a release não sai, e a merge seguinte publica outra
   versão. Nenhum job que grava no repositório compila, porque compilar roda o código das
   dependências. As merges são publicadas uma por vez, e rodar o workflow de novo numa merge que já

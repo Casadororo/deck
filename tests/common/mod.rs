@@ -11,7 +11,18 @@ pub fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("deck-test-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    let dir = dir.canonicalize().unwrap();
+    // git takes no address with Windows's `\\?\`.
+    match dir.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => dir,
+    }
+}
+
+/// The address of the repository in `dir`, for git: `file:///home/a/deck`, `file:///C:/deck`.
+pub fn address(dir: &Path) -> String {
+    let path = dir.display().to_string().replace('\\', "/");
+    format!("file:///{}", path.trim_start_matches('/'))
 }
 
 /// `git <args>` in `dir`, which must work; what it printed.

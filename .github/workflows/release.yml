@@ -1,8 +1,9 @@
 name: Release
 
 # Every merge into main publishes a version of deck: .github/release.sh picks it, checks that deck
-# says it, and pushes its tag. Then the tag's GitHub release gets the deck built for Linux x86_64,
-# which `deck update` downloads with curl; elsewhere, or without curl, it builds the tag with cargo.
+# says it, and pushes its tag. Then the tag's GitHub release gets the decks built for Linux and
+# Windows x86_64, which `deck update` downloads with curl; elsewhere, or without curl, it builds the
+# tag with cargo.
 # A merge that only changes the site publishes no version: every deck would update to the same code.
 
 on:
@@ -107,10 +108,49 @@ jobs:
           path: deck-x86_64-linux*
           if-no-files-found: error
 
-  # The tag's GitHub release, with the files of the build: gh is on the runner, not in the
+  # The deck of the tag for Windows, with the C runtime in it: it asks for no Visual C++ to be
+  # installed.
+  windows:
+    needs: tag
+    if: needs.tag.outputs.version != ''
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      DECK_RELEASE: "1"
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ needs.tag.outputs.version }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release
+      - run: cargo build --release --locked
+      - name: The deck and its SHA-256
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          says=$(target/release/deck.exe --version)
+          if [ "$says" != "deck $VERSION" ]; then
+            echo "::error::deck --version says \"$says\", not \"deck $VERSION\""
+            exit 1
+          fi
+          cp target/release/deck.exe deck-x86_64-windows.exe
+          sha256sum deck-x86_64-windows.exe >deck-x86_64-windows.exe.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deck-x86_64-windows
+          path: deck-x86_64-windows.exe*
+          if-no-files-found: error
+
+  # The tag's GitHub release, with the files of both builds: gh is on the runner, not in the
   # build's container.
   publish:
-    needs: [tag, deck]
+    needs: [tag, deck, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -125,4 +165,4 @@ jobs:
           VERSION: ${{ needs.tag.outputs.version }}
         run: |
           gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "deck $VERSION" --notes "deck $VERSION for Linux x86_64, which deck update downloads and checks against its SHA-256."
+            --title "deck $VERSION" --notes "deck $VERSION for Linux and Windows x86_64, which deck update downloads and checks against its SHA-256."

@@ -3,6 +3,9 @@
 //! it builds nothing. The real run on deck itself, which `deck update` then installs, is the
 //! ignored test in tests/update.rs.
 
+// release.sh is a script of bash, which runs in the workflow, on Linux.
+#![cfg(unix)]
+
 mod common;
 
 use std::fs;
