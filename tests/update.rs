@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{commit, git, head, init, scratch, text};
+use common::{address, commit, git, head, init, scratch, text};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -22,14 +22,14 @@ fn tagged(dir: &Path, tags: &[&str]) -> String {
         commit(dir, tag);
         git(dir, &["tag", tag]);
     }
-    format!("file://{}", dir.display())
+    address(dir)
 }
 
 /// The deck `cargo test` built, copied into `dir` as the deck in use.
 fn copy_of_deck(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let deck = bin.join("deck");
+    let deck = bin.join(format!("deck{}", std::env::consts::EXE_SUFFIX));
     fs::copy(env!("CARGO_BIN_EXE_deck"), &deck).unwrap();
     deck
 }
@@ -128,7 +128,7 @@ fn update_check_compares_with_the_highest_tag() {
         )
     );
 
-    let gone = format!("file://{}", dir.join("gone").display());
+    let gone = address(&dir.join("gone"));
     let output = deck(&copy, &gone, &["update"]);
     assert_eq!(output.status.code(), Some(1));
     let said = text(&output.stderr);

@@ -1,7 +1,7 @@
 //! `deck update`: deck's newest version in place of the one running, as `grove update`,
-//! `meridian update` and `vitals update` do, saying the same things. On Linux x86_64, the newest
-//! version is the latest release, which the Release workflow publishes minutes after the tag, with
-//! the deck built on Ubuntu 22.04 and its SHA-256; deck downloads them from the release's public
+//! `meridian update` and `vitals update` do, saying the same things. On Linux and Windows x86_64,
+//! the newest version is the latest release, which the Release workflow publishes minutes after the
+//! tag, with a deck built for each and its SHA-256; deck downloads them from the release's public
 //! pages with the machine's curl, so its proxy and certificates apply, and needs no login.
 //!
 //! Elsewhere, without curl, or when the release's deck does not run here (a glibc older than 2.34),
@@ -12,7 +12,8 @@
 //! commit) and cargo the dependencies (`--locked`: Cargo.lock has the SHA-256 of each crate).
 //!
 //! Either way, the new deck takes the place of the running one only once its `--version` says the
-//! new version, in one rename, so an update cut short leaves the old deck as it was.
+//! new version, in one rename, so an update cut short leaves the old deck as it was. On Windows,
+//! where a program that runs cannot be written over, the old deck is first renamed aside.
 //!
 //! An open deck also runs it on its own, as Claude Code does (`auto`): every hour, quietly, and
 //! the footer says when the new deck is in place, for the next deck opened. Only a release's deck,
@@ -37,12 +38,22 @@ pub const REPO: &str = "https://github.com/Casadororo/deck.git";
 /// Where deck's releases are: `latest` names the newest, `download/<tag>/<file>` its files.
 const RELEASES: &str = "https://github.com/Casadororo/deck/releases";
 
-/// The deck a release has, built for Linux x86_64, with its SHA-256 in `ASSET.sha256`.
-const ASSET: &str = "deck-x86_64-linux";
+/// The deck a release has for this system, with its SHA-256 in `ASSET.sha256`.
+const ASSET: &str = if cfg!(windows) {
+    "deck-x86_64-windows.exe"
+} else {
+    "deck-x86_64-linux"
+};
 
-/// Whether the releases have a deck for this computer: the Release workflow builds one for Linux
-/// x86_64 only.
-const READY_MADE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+/// Whether the releases have a deck for this computer: the Release workflow builds them for Linux
+/// and Windows, x86_64 only.
+const READY_MADE: bool = cfg!(all(
+    any(target_os = "linux", windows),
+    target_arch = "x86_64"
+));
+
+/// Where curl writes what nobody reads: Windows's own curl opens no /dev/null.
+const NOWHERE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// What this deck says to `--version`, and an update checks the new one says.
 pub const VERSION: &str = concat!("deck ", env!("CARGO_PKG_VERSION"));
@@ -97,6 +108,7 @@ pub fn run(repo: &str, check: bool, quiet: bool) -> Result<(), String> {
     }
     let installed = std::env::current_exe()
         .and_then(fs::canonicalize)
+        .map(crate::agy::clean_path)
         .map_err(|error| format!("achar o deck em uso: {error}"))?;
     let place = Beside::new(installed)?;
     let fetch = |folder: &Path| download(&tag, ASSET, folder);
@@ -149,6 +161,13 @@ fn quietly(installed: &Path, log: &Path) -> io::Result<ExitStatus> {
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        // A console of its own, unseen: closing deck's ends all that runs in it.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     command.status()
 }
@@ -232,7 +251,7 @@ pub(crate) fn last_release() -> Result<String, String> {
     let at = curl(&[
         "--head",
         "--output",
-        "/dev/null",
+        NOWHERE,
         "--write-out",
         "%{url_effective}",
         &latest,
@@ -326,13 +345,19 @@ fn unasked(program: &str, quiet: bool) -> Command {
 /// error as they come; `quiet`, at the lowest priority: deck updating itself takes only the CPU
 /// the agents leave.
 fn cargo(repo: &str, tag: &str, root: &Path, quiet: bool) -> Result<(), String> {
-    let mut command = if quiet {
+    let mut command = if quiet && cfg!(not(windows)) {
         let mut nice = unasked("nice", true);
         nice.args(["-n", "19", "cargo"]);
         nice
     } else {
-        unasked("cargo", false)
+        unasked("cargo", quiet)
     };
+    #[cfg(windows)]
+    if quiet {
+        use std::os::windows::process::CommandExt;
+        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+        command.creation_flags(IDLE_PRIORITY_CLASS);
+    }
     command
         .args(["install", "--quiet", "--locked"])
         .args(["--git", repo, "--tag", tag])
@@ -382,6 +407,8 @@ impl Beside {
         fs::File::create(&staged.0)
             .and_then(|_| fs::remove_file(&staged.0))
             .map_err(|error| format!("não dá para gravar em {}: {error}", dir.display()))?;
+        #[cfg(windows)]
+        clear_replaced(dir);
         Ok(Self { installed, staged })
     }
 
@@ -399,12 +426,15 @@ impl Beside {
         {
             return Err(fail("apagar a sobra de outra atualização,", error));
         }
-        let mut builder = fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
         // `create` fails on a folder already there, which create_dir_all would take.
         builder
             .create(&path)
@@ -435,9 +465,52 @@ impl Beside {
     }
 
     /// The file staged in place of the installed one, in one rename.
+    #[cfg(not(windows))]
     pub(crate) fn put(&self) -> Result<(), String> {
         fs::rename(&self.staged.0, &self.installed)
             .map_err(|error| format!("trocar {}: {error}; nada mudou", self.installed.display()))
+    }
+
+    /// The file staged in place of the installed one. Windows writes over no program that runs, and
+    /// this one does, but renames it: the old deck goes aside first, and comes back if the new one
+    /// cannot take its place. It stays there while a deck runs from it, until the next update.
+    #[cfg(windows)]
+    pub(crate) fn put(&self) -> Result<(), String> {
+        let installed = self.installed.display();
+        let old = self.staged.0.with_extension(REPLACED);
+        fs::rename(&self.installed, &old)
+            .map_err(|error| format!("afastar {installed}: {error}; nada mudou"))?;
+        if let Err(error) = fs::rename(&self.staged.0, &self.installed) {
+            return Err(match fs::rename(&old, &self.installed) {
+                Ok(()) => format!("trocar {installed}: {error}; nada mudou"),
+                Err(back) => format!(
+                    "trocar {installed}: {error}; o deck antigo ficou em {} ({back})",
+                    old.display()
+                ),
+            });
+        }
+        // Gone at once when nothing runs from it.
+        let _ = fs::remove_file(&old);
+        Ok(())
+    }
+}
+
+/// The extension of a deck an update put aside, `.deck-update-<id>.old`.
+#[cfg(windows)]
+const REPLACED: &str = "old";
+
+/// The decks other updates put aside in `dir`, gone, but the ones that still run.
+#[cfg(windows)]
+fn clear_replaced(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let ours = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".deck-update-");
+        if ours && path.extension().is_some_and(|ext| ext == REPLACED) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -742,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_is_the_latest_release_on_linux_x86_64_with_gh_and_the_highest_tag_otherwise() {
+    fn the_newest_is_the_latest_release_where_there_is_one_and_the_highest_tag_otherwise() {
         let unasked =
             || -> Result<String, String> { panic!("no release asked where there is none") };
         assert_eq!(
@@ -968,6 +1041,47 @@ mod tests {
         assert_eq!(version_of(&deck), Ok("deck 0.3.0".into()));
         held.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn takes_the_place_of_a_deck_that_runs_and_clears_it_on_the_next_update() {
+        let dir = scratch("update-running");
+        fs::create_dir_all(&dir).unwrap();
+        // A copy of this test, waiting on its input. No hard link: Windows deletes one that runs.
+        let installed = dir.join("deck.exe");
+        fs::copy(std::env::current_exe().unwrap(), &installed).unwrap();
+        let mut running = Command::new(&installed)
+            .args(["--exact", "agy::tests::stands_in_for_agy"])
+            .env("DECK_STAND_IN", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let left = || {
+            let names = fs::read_dir(&dir).unwrap().flatten();
+            names
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == REPLACED))
+                .count()
+        };
+        let place = Beside::new(installed.clone()).unwrap();
+
+        assert!(place.put().unwrap_err().ends_with("; nada mudou"));
+        assert!(installed.is_file(), "nothing staged: the old one is back");
+        assert_eq!(left(), 0);
+
+        fs::write(&place.staged.0, "the new deck").unwrap();
+        place.put().unwrap();
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "the new deck");
+        assert_eq!(left(), 1, "the old one still runs");
+
+        running.kill().unwrap();
+        running.wait().unwrap();
+        Beside::new(installed.clone()).unwrap();
+        assert_eq!(left(), 0, "it ended");
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "the new deck");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
