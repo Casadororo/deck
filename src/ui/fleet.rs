@@ -308,6 +308,8 @@ pub struct Agents {
     pub waiting: bool,
     /// Only who waits for you and who works: the idle and the stopped hidden.
     pub quiet: bool,
+    /// The leme app's sessions hidden, on from the start.
+    pub hide_leme: bool,
     /// One account's sessions only.
     pub account: Option<PathBuf>,
     /// Part of a session's name, or of one of its PRs' number, and whether it is being typed.
@@ -448,6 +450,7 @@ impl Default for Agents {
         Self {
             waiting: false,
             quiet: false,
+            hide_leme: true,
             account: None,
             query: String::new(),
             typing: false,
@@ -572,6 +575,12 @@ enum Entry<'a> {
     Blank,
     /// How many sessions the filters leave out.
     Hidden(usize),
+}
+
+/// Whether the leme filter hides a session: out of every count and notice, and out of the list
+/// but while a search is on, which finds it.
+pub fn tucked(session: &Agent, agents: &Agents) -> bool {
+    agents.hide_leme && session.of_leme()
 }
 
 /// Whether the filters leave a session in the list, `now`.
@@ -814,11 +823,14 @@ fn entries<'a>(
     let mut hidden = 0;
     let rank = |session: &Agent| rank(agents, session);
     let ours = |s: &&Agent| accounts.iter().any(|account| account.dir == s.claude_dir);
+    // What the leme filter hides is not counted among the ones filtered out: its chip says it.
+    let kept =
+        |s: &&Agent| !tucked(s, agents) || (!agents.query.is_empty() && found(s, &agents.query));
     // Your groups first, each with its sessions of every account.
     for (at, (_, ids)) in agents.groups.iter().enumerate() {
         let theirs: Vec<&Agent> = all
             .iter()
-            .filter(|s| ids.contains(&s.id) && ours(s))
+            .filter(|s| ids.contains(&s.id) && ours(s) && kept(s))
             // Together, as there, the other accounts' are not counted out.
             .filter(|s| {
                 !agents.together || (agents.account.as_ref()).is_none_or(|dir| *dir == s.claude_dir)
@@ -849,6 +861,7 @@ fn entries<'a>(
             .iter()
             .filter(ours)
             .filter(ungrouped)
+            .filter(kept)
             .filter(|s| {
                 agents
                     .account
@@ -888,6 +901,7 @@ fn entries<'a>(
             .iter()
             .filter(|s| s.claude_dir == account.dir)
             .filter(ungrouped)
+            .filter(kept)
             .collect();
         let mut mine: Vec<&Agent> = theirs
             .iter()
@@ -1364,7 +1378,7 @@ fn counts(view: &View, account: &Account, spin: &str) -> Vec<Span<'static>> {
         view.snap
             .sessions
             .iter()
-            .filter(|s| s.claude_dir == account.dir)
+            .filter(|s| s.claude_dir == account.dir && !tucked(s, view.agents))
     };
     let mut spans = Vec::new();
     for activity in [
@@ -1549,6 +1563,22 @@ fn filters(view: &View, width: usize) -> (Vec<Line<'static>>, Vec<(Rect, Spot)>)
                 format!(" {text} "),
                 if set { lit } else { off },
             ));
+            groups.push(vec![(2, chip, Some(Spot::Action(action)))]);
+        }
+        // The leme's sessions, how many, only where there are some.
+        let leme = sessions(view.accounts, &view.snap.sessions)
+            .into_iter()
+            .filter(|session| session.of_leme())
+            .count();
+        if leme > 0 {
+            let action = Action::FilterLeme;
+            let text = if long {
+                format!(" esconder {leme} do leme ")
+            } else {
+                format!(" {leme} do leme ")
+            };
+            let mut chip: Vec<Span<'static>> = keyed(action).into_iter().collect();
+            chip.push(Span::styled(text, if agents.hide_leme { lit } else { off }));
             groups.push(vec![(2, chip, Some(Spot::Action(action)))]);
         }
         // How recently they changed, a strip as the accounts'.
@@ -1841,8 +1871,11 @@ pub(super) fn body(view: &View, spin: &str, width: usize, one: bool) -> Body {
     let mut spots = Vec::new();
     let mut at = None;
     if listed.is_empty() {
+        let all = &view.snap.sessions;
         let said = if filtering(view.agents) {
             "Nenhuma sessão passa pelos filtros."
+        } else if !all.is_empty() && all.iter().all(|session| tucked(session, view.agents)) {
+            "Só há sessões do leme, e elas estão escondidas."
         } else {
             "Nenhuma sessão aberta. ⏎ numa conta abre o claude agents ou agy agentview dela, para começar uma."
         };
@@ -1942,7 +1975,7 @@ fn named(view: &View, top: bool, at: usize, hidden: &[&Agent], width: usize) -> 
         let said = format!("  {n} {}", plural(n, "sessão", "sessões"));
         spans.push(Span::styled(said, p.muted()));
         let waiting = (hidden.iter())
-            .filter(|session| state(session) == Activity::Waiting)
+            .filter(|s| state(s) == Activity::Waiting && !tucked(s, view.agents))
             .count();
         if waiting > 0 {
             let said = format!("  ◆ {waiting} esperando você");
@@ -2360,6 +2393,7 @@ fn summary(account: &Account, sessions: &[&Agent], p: &Palette) -> Vec<Span<'sta
 pub(super) fn states(view: &View) -> Vec<Activity> {
     sessions(view.accounts, &view.snap.sessions)
         .into_iter()
+        .filter(|session| !tucked(session, view.agents))
         .map(state)
         .collect()
 }
@@ -2416,7 +2450,8 @@ pub(super) fn details(view: &View, spin: &str, width: usize) -> Option<Details> 
                 Style::new().fg(p.yellow),
             ));
         }
-        let sessions = sessions(view.accounts, &view.snap.sessions);
+        let mut sessions = sessions(view.accounts, &view.snap.sessions);
+        sessions.retain(|session| !tucked(session, view.agents));
         let mut counts = summary(account, &sessions, p);
         for activity in [
             Activity::Working,

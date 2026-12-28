@@ -151,7 +151,8 @@ as do Antigravity / `agy` (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity-c
   trabalham; passada meia hora assim, o ◷ fica vermelho, para você ver se o shell travou ou ficou
   esquecido.
 - **Filtros**, numa linha sobre a lista, cada um numa caixinha que acende quando está ligado:
-  **só as que esperam você**, **esconder ociosas e paradas** (fica salvo), **o período**, uma
+  **só as que esperam você**, **esconder ociosas e paradas** (fica salvo), **esconder as do leme**
+  ([abaixo](#as-sessões-do-leme)), **o período**, uma
   faixa com `tudo`, `hoje` e `semana`, as que mudaram nas últimas 24 horas ou 7 dias (o `h` passa
   pelos três, e fica salvo), **só as de uma conta**, uma faixa com `todas` e o número de cada conta
   na cor do cartão dela, e, no fim da linha, a busca pelo nome ou pela PR: `Ctrl+K` (ou `/`) filtra
@@ -289,6 +290,17 @@ não renovado` e o deck tenta de novo a cada minuto. Sem resposta, a aba mostra 
 Claude Code salvou, em cinza quando tem mais de 10 minutos. As leituras da última semana ficam em `~/.config/deck/usage`, uma por linha, com a
 pasta e o e-mail da conta, e o gráfico abre com as do login de agora, com um ponto onde nenhum deck
 estava com a aba aberta.
+
+### As sessões do leme
+
+Quem usa o app leme vê o deck encher das sessões que ele abre, e por isso elas vêm escondidas: os
+trabalhos dele, de nome `leme · …`, e as conversas, que rodam numa pasta dentro da pasta de dados
+dele (`$XDG_DATA_HOME/leme`, ou `~/.local/share/leme`). Um agente seu chamado `leme: …`, mexendo no
+código do leme, fica na lista. Escondidas, elas não entram nas contagens de estado nem avisam, que o
+leme já avisa no app dele, e a revisão de um PR em que só elas trabalharam também não; a caixinha **esconder N do leme**, que só aparece quando há alguma, diz
+quantas são, e o `L` mostra ou esconde, e fica salvo. A busca (`Ctrl+K`) acha uma mesmo escondida.
+
+![A aba agents com três sessões do leme escondidas: a caixinha esconder 3 do leme, acesa, com a tecla L antes, e na lista a sessão leme: botão de voltar](leme-after.png)
 
 ### Os PRs de uma sessão
 
@@ -499,7 +511,7 @@ falta largura, sai uma por vez, a de menor prioridade; as configurações (`,`) 
 todas. Com o Claude Code ao lado, à esquerda fica só o `Enter` e o caminho de volta. Dentro do
 Claude Code de uma sessão, `Ctrl+K`, `Ctrl+P` e `Ctrl+D` são dele.
 
-![A ajuda na aba agents num painel de 93 x 25: Teclas · agents; à esquerda, as teclas do deck, ↑↓ jk, ⏎, Esc, Tab, Ctrl+Z, Ctrl+C e 1 2 as abas, e os comandos do deck, Ctrl+P, Ctrl+D, Ctrl+K /, ?, q, r, a vírgula, t e d; à direita, os da aba, c, p, P, Shift+↑↓, Space, Ctrl+X, X, Ctrl+R, h, g, l, m, Shift+→, Shift+←, n, Ctrl+↑, Ctrl+↓ e Ctrl+O; embaixo, Ctrl+P lista os comandos da aba, e Ctrl+D os do deck; Tab num deles define a tecla](help.png)
+![A ajuda na aba agents num painel de 93 x 25: Teclas · agents; à esquerda, as teclas do deck, ↑↓ jk, ⏎, Esc, Tab, Ctrl+Z, Ctrl+C e 1 2 as abas, e os comandos do deck, Ctrl+P, Ctrl+D, Ctrl+K /, ?, q, r, a vírgula, t e d; à direita, os da aba, c, p, P, Shift+↑↓, Space, Ctrl+X, X, Ctrl+R, L, h, g, l, m, Shift+→, Shift+←, n, Ctrl+↑, Ctrl+↓ e Ctrl+O; embaixo, Ctrl+P lista os comandos da aba, e Ctrl+D os do deck; Tab num deles define a tecla](help.png)
 
 As imagens são o próprio deck, no tema Tokyo Night, com dados de demonstração. Cada estado tem a
 sua cor: roxo para quem espera você, verde para quem trabalha, azul para o shell rodando, amarelo
@@ -693,7 +705,8 @@ apagam a última palavra.
 **O mouse também.** Um clique numa aba da linha de cima a mostra, e numa tecla do rodapé faz o que
 ela diz. Numa linha da lista, uma conta, uma sessão, uma seção ou um grupo, o clique a escolhe, e
 outro clique na já escolhida a abre, como o `Enter`. O cartão de uma conta a escolhe, e os filtros
-respondem ao clique: só as que esperam você, esconder as ociosas, a conta (ou todas) e a busca. No
+respondem ao clique: só as que esperam você, esconder as ociosas e as do leme, a conta (ou todas) e
+a busca. No
 `Ctrl+P` e no `Ctrl+D`, o clique escolhe o comando e outro o faz; um clique fora dele o fecha. A
 roda move a seleção. Sobre o Claude Code da sessão, o mouse é dele, e um clique ali lhe dá as
 teclas.
@@ -778,6 +791,7 @@ do arquivo continua valendo.
 | `agent:rename` | Renomear a sessão na própria linha, com o `/rename` do Claude Code; na linha de uma seção ou de um grupo, dar outro nome a ele | agents | `ctrl+r` |
 | `agents:filterWaiting` | Só as sessões que esperam você; de novo, todas | agents |  |
 | `agents:filterQuiet` | Esconder as sessões ociosas e paradas; a escolha fica salva | agents |  |
+| `agents:filterLeme` | Esconder as sessões do app leme, como vêm; de novo, mostrá-las; a escolha fica salva | agents | `L` |
 | `agents:filterAccount` | Só as sessões de uma conta, uma de cada vez, e depois todas | agents |  |
 | `agents:filterRecent` | Só as sessões que mudaram hoje (24 h), nesta semana (7 dias), e depois todas; a escolha fica salva | agents | `h` |
 | `agents:accounts` | As sessões separadas por conta, ou todas juntas só por pasta, com a conta de cada uma; a escolha fica salva | agents | `g` |
@@ -921,6 +935,8 @@ As suas escolhas ficam em `~/.config/deck/` (ou `$XDG_CONFIG_HOME/deck/`), cada 
   (`conta,nome,faz,direita,modelo,esforço,-tokens,pr,-pasta,tempo`), gravadas a cada mudança no
   menu. Uma coluna que o arquivo não tem entra no fim, como o deck a traz.
 - `quiet`: `on` quando a aba agents esconde as sessões ociosas e paradas, e `off` quando não.
+- `leme`: `off` quando a aba agents mostra as sessões do app leme; sem o arquivo, ou com `on`, elas
+  ficam escondidas.
 - `together`: `on` quando as sessões de todas as contas ficam juntas, só por pasta, gravado a cada
   `g`.
 - `recent`: o período das sessões, `tudo`, `hoje` ou `semana`, gravado a cada `h`.

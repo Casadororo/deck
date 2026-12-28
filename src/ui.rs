@@ -3852,6 +3852,99 @@ pub(crate) mod tests {
     static NO_AGENTS: std::sync::LazyLock<fleet::Agents> =
         std::sync::LazyLock::new(fleet::Agents::default);
 
+    /// The fleet with what the leme app opens, two jobs and a conversation, one job waiting for
+    /// you, and a session of yours on leme's code.
+    fn with_leme(snap: &mut Snapshot) {
+        let code = PathBuf::from("/home/ana/code/portal");
+        let data = crate::scan::leme_data().unwrap().join("cerebro");
+        for (id, name, cwd, activity, said) in [
+            (
+                "1e000001",
+                "leme · Conferir a nota recusada",
+                &code,
+                Activity::Waiting,
+                "Posso reenviar a nota?",
+            ),
+            (
+                "1e000002",
+                "leme · Conciliar o extrato",
+                &code,
+                Activity::Working,
+                "lendo o extrato de outubro",
+            ),
+            (
+                "1e000003",
+                "cerebro-b0",
+                &data,
+                Activity::Idle,
+                "caixa de entrada em dia",
+            ),
+            (
+                "1e000004",
+                "leme: botão de voltar",
+                &code,
+                Activity::Idle,
+                "o botão volta para a lista",
+            ),
+        ] {
+            let mut agent = Agent::made_up(id, name, activity);
+            (agent.cwd, agent.updated) = (cwd.clone(), NOW - 120);
+            if activity == Activity::Waiting {
+                agent.needs = Some(said.into());
+            } else {
+                agent.detail = Some(said.into());
+            }
+            snap.sessions.push(agent);
+        }
+    }
+
+    #[test]
+    fn the_leme_sessions_hide_from_the_start_and_say_how_many() {
+        let (accounts, mut snap) = fleet();
+        let shown = |snap: &Snapshot, agents: &fleet::Agents| {
+            let view = View {
+                keys: own(),
+                ..agents_view(snap, &accounts, agents, None)
+            };
+            screen(&view, (140, 40))
+        };
+        let mut agents = fleet::Agents::default();
+        // Without them, nothing of the leme's is on the screen.
+        let without = shown(&snap, &agents);
+        assert!(!without.contains("do leme"), "{without}");
+        with_leme(&mut snap);
+        // The top line and the card count who waits without the hidden one, and the line under
+        // the list does not count them as filtered out.
+        let text = shown(&snap, &agents);
+        assert!(text.contains("L  esconder 3 do leme"), "{text}");
+        assert!(text.contains("leme: botão de voltar"), "{text}");
+        for hidden in ["leme · ", "cerebro", "fora dos filtros"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+        let top = |text: &str| text.lines().next().unwrap().to_string();
+        assert_eq!(top(&text), top(&without), "{text}");
+        // A search finds one, and it still counts for nothing.
+        agents.query = "nota recusada".into();
+        let found = shown(&snap, &agents);
+        assert!(found.contains("leme · Conferir a nota recusada"), "{found}");
+        // The other hidden ones are not among the filtered out: all but the one found are yours.
+        let yours = format!("{} sessões fora dos filtros", snap.sessions.len() - 3);
+        assert!(found.contains(&yours), "{yours}: {found}");
+        assert_eq!(top(&found), top(&without), "{found}");
+        // Shown, they are sessions as any other.
+        agents.query.clear();
+        agents.hide_leme = false;
+        let all = shown(&snap, &agents);
+        assert!(all.contains("leme · Conciliar o extrato"), "{all}");
+        assert!(all.contains("cerebro-b0"), "{all}");
+        assert_ne!(top(&all), top(&without), "{all}");
+        // Alone on the machine, hidden: the list does not say there is no session open.
+        snap.sessions
+            .retain(|session| session.name.starts_with("leme · "));
+        let alone = shown(&snap, &fleet::Agents::default());
+        assert!(alone.contains("Só há sessões do leme"), "{alone}");
+    }
+
     /// The top line of the pictures: deck's own tabs.
     const PICTURED: [Tab; 2] = [Tab::Fleet, Tab::Vitals];
 
@@ -4871,6 +4964,12 @@ pub(crate) mod tests {
             (shown.palette, shown.details, shown.keys) = (tokyo, details, own());
             picture(name, &shown, size, dir.as_deref());
         }
+        // With the leme app's sessions, hidden: the chip says how many.
+        let (their_accounts, mut with) = fleet();
+        with_leme(&mut with);
+        let mut shown = fleet_view(&with, &their_accounts, Some(&waiting));
+        (shown.palette, shown.keys) = (tokyo, own());
+        picture("leme-140x40", &shown, (140, 40), dir.as_deref());
         // P on BI Perf: its PRs in the modal, with what GitHub says of each: merged, its CI
         // failing, a draft whose CI runs and closed, approved, reviewed for ana to answer, and in
         // review, the second chosen.

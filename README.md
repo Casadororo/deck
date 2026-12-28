@@ -48,7 +48,8 @@ All background sessions of every Claude Code config dir (`~/.claude`, `~/.claude
 - open the pull requests a session worked on (`p`), or list them with their CI and review state
   from GitHub (`P`);
 - filter to the sessions waiting for you, by account (including `agy`) or by period, and organize
-  them in your own groups and sections.
+  them in your own groups and sections;
+- keep the sessions the leme app opens out of the way: they are hidden until you press `L`.
 
 ![Claude Code and Antigravity (agy / Gemini) accounts side by side in a 140 x 36 terminal, each with its 5-hour and weekly quota, sessions, Gemini models (neon 4, carbon 4), tokens and pull requests](docs/agents-agy.png)
 

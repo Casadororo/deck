@@ -61,6 +61,7 @@ pub enum Action {
     Rename,
     FilterWaiting,
     FilterQuiet,
+    FilterLeme,
     FilterAccount,
     FilterRecent,
     Together,
@@ -102,6 +103,7 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
     (Action::Rename, "agent:rename", "renomear a sessão na própria linha; na linha de uma seção ou de um grupo, ele", &[]),
     (Action::FilterWaiting, "agents:filterWaiting", "filtrar: só as sessões que esperam você", &[]),
     (Action::FilterQuiet, "agents:filterQuiet", "filtrar: esconder as sessões ociosas e paradas", &[]),
+    (Action::FilterLeme, "agents:filterLeme", "filtrar: esconder as sessões do leme", &[]),
     (Action::FilterAccount, "agents:filterAccount", "filtrar por conta: as sessões de uma conta, uma de cada vez", &[]),
     (Action::FilterRecent, "agents:filterRecent", "filtrar por período: as sessões de hoje (24 h), da semana (7 dias) ou todas", &[]),
     (Action::Together, "agents:accounts", "agrupar as sessões por conta e pasta, ou só por pasta", &[]),
@@ -135,6 +137,7 @@ pub const DEFAULTS: &[(Context, &str, Action)] = &[
     (Some(Tab::Fleet), "X", Action::Recover),
     (Some(Tab::Fleet), "ctrl+r", Action::Rename),
     (Some(Tab::Fleet), "l", Action::Limits),
+    (Some(Tab::Fleet), "L", Action::FilterLeme),
     (Some(Tab::Fleet), "h", Action::FilterRecent),
     (Some(Tab::Fleet), "g", Action::Together),
     (Some(Tab::Fleet), "m", Action::Group),
@@ -234,11 +237,10 @@ impl Action {
     pub fn on(self, tab: Tab) -> bool {
         use Action::*;
         match self {
-            New | FilterWaiting | FilterQuiet | FilterAccount | FilterRecent | Together
-            | Limits | Columns | Resume | Group | Indent | Outdent | Section | Promote | Demote
-            | Stop | MoveUp | MoveDown | Pr | Prs | Recover | Rename | Details | Claude => {
-                tab == Tab::Fleet
-            }
+            New | FilterWaiting | FilterQuiet | FilterLeme | FilterAccount | FilterRecent
+            | Together | Limits | Columns | Resume | Group | Indent | Outdent | Section
+            | Promote | Demote | Stop | MoveUp | MoveDown | Pr | Prs | Recover | Rename
+            | Details | Claude => tab == Tab::Fleet,
             _ => true,
         }
     }
