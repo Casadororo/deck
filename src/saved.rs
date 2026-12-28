@@ -321,6 +321,16 @@ impl Saved {
         )
     }
 
+    /// Whether the leme app's sessions are hidden; anything but `off` hides them.
+    pub fn hide_leme(&self) -> bool {
+        self.read("leme").is_none_or(|hide| hide != "off")
+    }
+
+    pub fn save_hide_leme(&self, hide: bool) -> Result<(), String> {
+        let value = if hide { "on" } else { "off" };
+        self.write("leme", value, "o filtro das sessões do leme")
+    }
+
     /// Whether the details panel shows; anything but `on` hides it.
     pub fn details(&self) -> bool {
         self.read("details").is_some_and(|details| details == "on")

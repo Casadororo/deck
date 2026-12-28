@@ -91,6 +91,22 @@ impl Agent {
     pub fn killable(&self) -> bool {
         self.background || self.activity != Activity::Gone && self.process.is_some()
     }
+
+    /// Whether the leme app opened it: a job of its own, `leme · …`, or a conversation of its,
+    /// which runs in a folder of its data. `leme: …` is yours, an agent on leme's code.
+    pub fn of_leme(&self) -> bool {
+        self.name.starts_with("leme · ")
+            || leme_data().is_some_and(|data| self.cwd.starts_with(data))
+    }
+}
+
+/// The leme app's data folder: `$XDG_DATA_HOME/leme`, or `~/.local/share/leme`.
+pub fn leme_data() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| crate::agy::home_dir().map(|home| home.join(".local/share")))?;
+    Some(base.join("leme"))
 }
 
 #[cfg(test)]
@@ -1296,6 +1312,22 @@ mod tests {
         let year = year_of_era + era * 400 + i64::from(month <= 2);
         let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    }
+
+    #[test]
+    fn knows_the_sessions_of_the_leme_app_from_yours() {
+        let data = leme_data().unwrap();
+        let session = |name: &str, cwd: PathBuf| Agent {
+            cwd,
+            ..Agent::made_up("a1", name, Activity::Idle)
+        };
+        let repository = PathBuf::from("/home/ana/leme");
+        // A job of its own, wherever it works, and a conversation, by its folder.
+        assert!(session("leme · Revisar a nota", repository.clone()).of_leme());
+        assert!(session("cerebro-b0", data.join("cerebro")).of_leme());
+        // Yours, on leme's code.
+        assert!(!session("leme: botão de voltar", repository.clone()).of_leme());
+        assert!(!session("cerebro-b0", repository).of_leme());
     }
 
     #[test]
