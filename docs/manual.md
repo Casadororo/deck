@@ -297,9 +297,8 @@ Quem usa o app leme vê o deck encher das sessões que ele abre, e por isso elas
 trabalhos dele, de nome `leme · …`, e as conversas, que rodam numa pasta dentro da pasta de dados
 dele (`$XDG_DATA_HOME/leme`, ou `~/.local/share/leme`). Um agente seu chamado `leme: …`, mexendo no
 código do leme, fica na lista. Escondidas, elas não entram nas contagens de estado nem avisam, que o
-leme já avisa no app dele; a caixinha **esconder N do leme**, que só aparece quando há alguma, diz
+leme já avisa no app dele, e a revisão de um PR em que só elas trabalharam também não; a caixinha **esconder N do leme**, que só aparece quando há alguma, diz
 quantas são, e o `L` mostra ou esconde, e fica salvo. A busca (`Ctrl+K`) acha uma mesmo escondida.
-O aviso de PR revisado continua valendo para os PRs delas.
 
 ![A aba agents com três sessões do leme escondidas: a caixinha esconder 3 do leme, acesa, com a tecla L antes, e na lista a sessão leme: botão de voltar](leme-after.png)
 

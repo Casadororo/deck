@@ -824,7 +824,8 @@ fn entries<'a>(
     let rank = |session: &Agent| rank(agents, session);
     let ours = |s: &&Agent| accounts.iter().any(|account| account.dir == s.claude_dir);
     // What the leme filter hides is not counted among the ones filtered out: its chip says it.
-    let kept = |s: &&Agent| !agents.query.is_empty() || !tucked(s, agents);
+    let kept =
+        |s: &&Agent| !tucked(s, agents) || (!agents.query.is_empty() && found(s, &agents.query));
     // Your groups first, each with its sessions of every account.
     for (at, (_, ids)) in agents.groups.iter().enumerate() {
         let theirs: Vec<&Agent> = all
@@ -1870,8 +1871,11 @@ pub(super) fn body(view: &View, spin: &str, width: usize, one: bool) -> Body {
     let mut spots = Vec::new();
     let mut at = None;
     if listed.is_empty() {
+        let all = &view.snap.sessions;
         let said = if filtering(view.agents) {
             "Nenhuma sessão passa pelos filtros."
+        } else if !all.is_empty() && all.iter().all(|session| tucked(session, view.agents)) {
+            "Só há sessões do leme, e elas estão escondidas."
         } else {
             "Nenhuma sessão aberta. ⏎ numa conta abre o claude agents ou agy agentview dela, para começar uma."
         };

@@ -3927,6 +3927,9 @@ pub(crate) mod tests {
         agents.query = "nota recusada".into();
         let found = shown(&snap, &agents);
         assert!(found.contains("leme · Conferir a nota recusada"), "{found}");
+        // The other hidden ones are not among the filtered out: all but the one found are yours.
+        let yours = format!("{} sessões fora dos filtros", snap.sessions.len() - 3);
+        assert!(found.contains(&yours), "{yours}: {found}");
         assert_eq!(top(&found), top(&without), "{found}");
         // Shown, they are sessions as any other.
         agents.query.clear();
@@ -3935,6 +3938,11 @@ pub(crate) mod tests {
         assert!(all.contains("leme · Conciliar o extrato"), "{all}");
         assert!(all.contains("cerebro-b0"), "{all}");
         assert_ne!(top(&all), top(&without), "{all}");
+        // Alone on the machine, hidden: the list does not say there is no session open.
+        snap.sessions
+            .retain(|session| session.name.starts_with("leme · "));
+        let alone = shown(&snap, &fleet::Agents::default());
+        assert!(alone.contains("Só há sessões do leme"), "{alone}");
     }
 
     /// The top line of the pictures: deck's own tabs.

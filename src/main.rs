@@ -2463,12 +2463,17 @@ impl App {
                 self.message = self.saved.save_quiet(self.agents.quiet).err();
                 self.repick();
             }
+            // With none there is no chip to say what the key did.
+            A::FilterLeme if !self.snap.sessions.iter().any(scan::Agent::of_leme) => {
+                self.message = Some("nenhuma sessão do leme para mostrar ou esconder".into());
+            }
             A::FilterLeme => {
                 self.agents.hide_leme = !self.agents.hide_leme;
                 self.message = self.saved.save_hide_leme(self.agents.hide_leme).err();
                 self.repick();
                 // A notice of a session now hidden leaves.
                 self.notice_waiting();
+                self.notice_reviewed(Vec::new());
             }
             A::Together => {
                 self.agents.together = !self.agents.together;
@@ -2631,13 +2636,25 @@ impl App {
 
     /// A pull request GitHub just said reviewed for its author to answer joins the notices, and
     /// the terminal's bell rings. One answered, asked to review again, merged or closed leaves them.
+    /// One only hidden leme sessions worked on tells nothing: leme does, in its app.
     fn notice_reviewed(&mut self, reviewed: Vec<(String, moves::Info)>) {
         let prs = &self.snap.prs;
+        let tucked = |link: &str| {
+            let mut theirs = (self.snap.sessions.iter())
+                .filter(|s| s.prs.iter().any(|pr| pr.trim_end_matches('/') == link))
+                .peekable();
+            theirs.peek().is_some() && theirs.all(|s| ui::fleet::tucked(s, &self.agents))
+        };
         self.notices.retain(|notice| match notice {
-            Notice::Reviewed { link, .. } => prs.get(link).is_some_and(|state| state == "REVIEWED"),
+            Notice::Reviewed { link, .. } => {
+                prs.get(link).is_some_and(|state| state == "REVIEWED") && !tucked(link)
+            }
             Notice::Waiting { .. } => true,
         });
         for (link, info) in reviewed {
+            if tucked(&link) {
+                continue;
+            }
             self.notices.push(Notice::Reviewed {
                 link,
                 title: info.title,
@@ -5816,6 +5833,30 @@ mod tests {
         press(&mut app, KeyCode::Char('L'));
         assert!(app.notices.is_empty());
         assert!(open(&dir).agents.hide_leme);
+        // Nor does a review of a PR only hidden ones worked on; with one of yours on it, it does.
+        let link = "https://github.com/acme/portal/pull/7".to_string();
+        let info = moves::Info {
+            state: "OPEN".into(),
+            review: Some("CHANGES_REQUESTED".into()),
+            to_answer: vec!["bruno-dev".into()],
+            ..moves::Info::default()
+        };
+        app.snap.prs.insert(link.clone(), "REVIEWED".into());
+        app.snap.sessions.last_mut().unwrap().prs = vec![link.clone()];
+        app.bell = false;
+        app.notice_reviewed(vec![(link.clone(), info.clone())]);
+        assert!(app.notices.is_empty() && !app.bell);
+        app.snap.sessions[0].prs = vec![link.clone()];
+        app.notice_reviewed(vec![(link, info)]);
+        assert!(app.bell && app.notices.len() == 1);
+        // It goes if the one of yours leaves.
+        app.snap.sessions[0].prs.clear();
+        app.notice_reviewed(Vec::new());
+        assert!(app.notices.is_empty());
+        // With no leme session, L has nothing to turn.
+        app.snap.sessions.pop();
+        press(&mut app, KeyCode::Char('L'));
+        assert!(app.agents.hide_leme && app.message.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
