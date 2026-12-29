@@ -806,40 +806,37 @@ fn ttyd_lines(state: crate::ttyd::State, width: usize, p: &Palette) -> Vec<Line<
         )),
         None => head.push(Span::styled("   ttyd · beta", p.muted())),
     }
+    use crate::ttyd::{ALONE, BACK, INSTALL, REFUSED};
     let said = match (state.installed, state.on, state.address.is_some()) {
         _ if state.old => {
             "Este serviço é de uma versão antiga do deck e escuta na porta 7681, sem senha. ⏎ \
              desliga; ⏎ de novo liga o novo, sem a porta."
+                .into()
         }
         (_, true, true) => {
             "Abra esse endereço no navegador do outro computador: cada página abre um deck só \
              dela. Não há senha: alcança a página quem as regras de acesso da sua tailnet \
              deixarem, e quem tem conta neste computador. ⏎ desliga o ttyd e tira a página do \
              Tailscale."
+                .into()
         }
-        (_, true, false) if state.publish.is_some() => {
-            "O ttyd está ligado, mas o Tailscale não publica a página. Publicar um socket pode \
-             pedir root: rode o comando abaixo uma vez, noutro terminal (para copiar, arraste com \
-             Shift), depois saia desta aba e volte. ⏎ desliga o ttyd."
-        }
+        (_, true, false) if state.publish.is_some() => format!(
+            "O ttyd está ligado, mas o Tailscale não publica a página. {REFUSED} (para copiar, \
+             arraste com Shift), depois saia desta aba e volte. ⏎ desliga o ttyd."
+        ),
         (_, true, false) => {
-            "Sem o Tailscale, não há endereço para abrir: o ttyd escuta só num socket que só o \
-             seu usuário alcança. ⏎ desliga o ttyd."
+            format!("Sem o Tailscale, não há endereço para abrir: {ALONE}. ⏎ desliga o ttyd.")
         }
-        (false, false, _) => {
-            "O ttyd não está instalado. No Ubuntu, sudo apt install ttyd; ou baixe-o de \
-             github.com/tsl0922/ttyd/releases para uma pasta do PATH."
-        }
-        (true, false, _) => {
+        (false, false, _) => format!("O ttyd não está instalado. {INSTALL}"),
+        (true, false, _) => format!(
             "⏎ liga o ttyd, e o deck abre no navegador de outro computador, pelo Tailscale. Não há \
              senha: alcança a página quem as regras de acesso da sua tailnet deixarem, e quem tem \
-             conta neste computador. Ele segue ligado quando o deck fecha, e volta com o \
-             computador."
-        }
+             conta neste computador. Ele segue ligado quando o deck fecha, e {BACK}."
+        ),
     };
     let mut lines = [
         vec![Line::from(""), Line::from(head), Line::from("")],
-        paragraph(said, "  ", width, p.muted()),
+        paragraph(&said, "  ", width, p.muted()),
     ]
     .concat();
     // On a line of its own, to be copied whole where the screen is wide enough.
@@ -5779,6 +5776,7 @@ pub(crate) mod tests {
             ..alone.clone()
         };
         for (name, state) in [
+            ("ttyd-missing-118x30", &crate::ttyd::State::default()),
             ("ttyd-publish-118x30", &publish),
             ("ttyd-118x30", &off),
             ("ttyd-on-118x30", &on),

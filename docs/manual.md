@@ -405,10 +405,25 @@ navegador abre não tem a aba ttyd, porque desligá-la de lá fecharia a própri
 Quem ligou a aba numa versão anterior segue com o serviço antigo, numa porta sem senha
 (`127.0.0.1:7681`), até desligar e ligar de novo. A aba avisa.
 
-Precisa do ttyd no `PATH` (no Ubuntu, `sudo apt install ttyd`) e do systemd, então funciona só no
-Linux. O pacote do Ubuntu liga, ao instalar, um serviço próprio na porta 7681, com uma tela de
-login. A aba não usa esse serviço; se ele não tem outro uso, desligue-o com
-`sudo systemctl disable --now ttyd`.
+Precisa do ttyd no `PATH` (no Ubuntu, `sudo apt install ttyd`) e, no Linux, do systemd. O pacote do
+Ubuntu liga, ao instalar, um serviço próprio na porta 7681, com uma tela de login. A aba não usa
+esse serviço; se ele não tem outro uso, desligue-o com `sudo systemctl disable --now ttyd`.
+
+**No Windows**, instale o ttyd com `winget install tsl0922.ttyd` e abra o deck num terminal novo,
+que já o acha no `PATH`. O `Enter` liga e desliga do mesmo jeito, sem pedir administrador, com estas
+diferenças:
+
+- No lugar do serviço do systemd, o deck cria no Agendador de Tarefas a tarefa `deck-ttyd`, que roda
+  o ttyd sem janela e o liga de novo quando você entra no Windows. Com o computador ligado e ninguém
+  logado, a página não abre.
+- O Tailscale não publica um socket Unix no Windows, então o ttyd escuta na porta 7681, só neste
+  computador (`127.0.0.1`), e recusa quem não traz a identificação que o Tailscale põe em cada
+  pedido. Um site aberto num navegador daqui não consegue forjá-la; um programa daqui consegue. Um
+  aparelho com tag na tailnet não tem essa identificação, e a página o recusa.
+- Se outro programa já usa a porta 7681, ou a 8443 do Tailscale, o deck avisa e não mexe nele.
+- Se o ttyd não subir, o motivo fica em `deck-ttyd.log`, na pasta do deck.
+
+![A aba ttyd no Windows, desligada, numa tela de 118 x 30: ● desligado, ttyd · beta, e ⏎ liga o ttyd, e o deck abre no navegador de outro computador, pelo Tailscale; ele segue ligado quando o deck fecha, e volta quando você entra no Windows; embaixo, ⏎ ligar o ttyd](ttyd-windows.png)
 
 **Quando o Tailscale recusa.** Publicar um socket pede mais do Tailscale do que publicar uma porta,
 e ele pode recusar mesmo ao operador dele. O ttyd fica ligado, e a aba mostra o comando, que você
@@ -955,7 +970,8 @@ As suas escolhas ficam em `~/.config/deck/` (ou `$XDG_CONFIG_HOME/deck/`), cada 
   ([teclas](#teclas)). Sem o arquivo, só as que o deck traz. Os decks abertos o releem a cada 2 s.
 - `deck-ttyd.service`: o serviço do ttyd, gravado pelo `Enter` da [aba ttyd](#ttyd-o-deck-no-navegador-de-outro-computador-beta)
   ao ligá-lo. O systemd do usuário o liga pela pasta do deck, e o `Enter` que o desliga tira essa
-  ligação.
+  ligação. No Windows, são o `deck-ttyd.cmd`, que a tarefa `deck-ttyd` do Agendador roda, e o
+  `deck-ttyd.log`, com os erros do ttyd; o `Enter` que o desliga apaga a tarefa.
 
 Na mesma pasta ficam as leituras do uso das contas (`usage`), a hora em que um deck conferiu a
 versão mais nova (`update`) e como foi (`update.log`). No Unix, o deck deixa a pasta aberta só para
