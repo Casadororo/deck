@@ -5230,7 +5230,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_ttyd_tab_is_off_until_turned_on_and_never_in_the_deck_ttyd_opened() {
         let all = ui::parse_tabs("");

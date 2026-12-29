@@ -69,8 +69,10 @@ runs [ttyd](https://github.com/tsl0922/ttyd) on a Unix socket, with no network p
 publishes it on your tailnet (if Tailscale refuses, the tab shows the `sudo` command to run once).
 The page asks for no password and is your terminal: whoever your
 tailnet's access rules let in reaches it, which in a shared tailnet is not only you, and so does
-anyone with an account on this computer. Off until you turn the tab on in `Ctrl+D` › Tabs; Linux
-only.
+anyone with an account on this computer. Off until you turn the tab on in `Ctrl+D` › Tabs.
+
+On Windows, `Enter` turns on a scheduled task of yours instead, with no window and no administrator.
+There ttyd listens on `127.0.0.1:7681`, and answers only what comes through Tailscale.
 
 ### Your own tabs
 
@@ -141,7 +143,8 @@ Symbols: ◆ waiting for you · ⠸ working · ● idle · ◷ shell running · 
   `agy` (`agy -p`, `agy --conversation`, `agy agentview`, `UpdateConversation` RPC /
   `agy conversations clean`), when you ask.
 - **Writes** its settings and state in `~/.config/deck/`, a folder only you can open on Unix; the
-  ttyd tab writes its systemd user service there too, and systemd links it. Outside that folder,
+  ttyd tab writes its systemd user service there too, and systemd links it; on Windows, a script
+  and its log, and Task Scheduler keeps the task that runs it. Outside that folder,
   deck itself writes only:
   - an `agy` conversation's `annotations/<id>.pbtxt`, when you rename it, or bring it back with
     `X`, and no `agy` server answers;
